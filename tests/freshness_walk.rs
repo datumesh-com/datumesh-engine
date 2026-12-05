@@ -484,3 +484,70 @@ fn a_past_read_after_a_write_answers_with_the_write() {
         assert_eq!(grown(&rows, &all_rows(&w)), BTreeMap::new(), "past reads store nothing on a mesh");
     });
 }
+
+// ---- the same rule across a slice's width (found on production's copy, 5 Dec) ---------------------
+
+const TEMP: &str = "rates.example.org/temp";
+const TOTAL: &str = "calc.example.net/total";
+const S_ARG: &str = r#"{"type":"string","valid":false}"#;
+
+/// A held computed cell over a stored slice costs the same whatever the slice's width, after a restart, with
+/// the mesh's settings (the member-set row only, `DATUMESH_MANIFEST_STORE_MAX=0`): passes on 0.7.0 (rule G3's
+/// sequence check). Then a member is added that leaves the value equal (as a new daily Bank Rate leaves a
+/// `bank_rate_change` over an earlier range equal): the first reader rechecks the slice (early cutoff keeps the
+/// version); the next reader, in a fresh engine, pays the held cost again. On production's copy every first
+/// read after a restart of a held `bank_rate_change` over 13,121 members read each member's receipt by hash
+/// (13,126 statements, nothing written; CONTRACT-freshness-walk.md, Part A). FAILS on 0.7.0 at the next reader.
+#[test]
+fn a_held_read_over_a_slice_costs_the_same_at_any_width_and_an_equal_member_is_checked_once() {
+    on_thread(900, || {
+        let mut w = World::new();
+        w.stored_fn(TEMP, &[("region", S_ARG), ("station", S_ARG)]);
+        w.native_fn(TOTAL, &[TEMP], &[("region", S_ARG)], |c, i, b| {
+            let region = c.args["region"].scalar().unwrap().clone();
+            let members = i.read_slice(TEMP, &pattern(&[("region", bound(region)), ("station", open())]))?;
+            b.charge(members.len() as u64)?;
+            Ok(sum(members.iter().map(|m| &m.input.value)))
+        });
+        for (region, n) in [("narrow", 10), ("wide", 2_000)] {
+            for s in 0..n {
+                let cell = w.cell(TEMP, &[("region", text(region)), ("station", text(&format!("s{s:05}")))]);
+                w.publish(&cell, &(s % 10).to_string(), &t(10, 0));
+            }
+        }
+        let mesh = |b: EngineBuilder| mesh_settings(b).manifests(datumesh_engine::ManifestPolicy::MemberSetOnly);
+        let total = |r: &str| w.cell(TOTAL, &[("region", text(r))]);
+        w.clock.set(&c(1));
+        let setup = w.engine_with(mesh);
+        let held: BTreeMap<&str, Answer> =
+            ["narrow", "wide"].into_iter().map(|r| (r, setup.get_cell_current(&total(r), &c(1)).unwrap())).collect();
+        w.clock.set(&c(2));
+        let rows = all_rows(&w);
+        let mut n = BTreeMap::new();
+        for r in ["narrow", "wide"] {
+            let (wire, e) = wired(&w, mesh);
+            assert_eq!(e.get_cell_current(&total(r), &c(2)).unwrap(), held[r], "{r}: the held answer");
+            n.insert(r, total_of(&wire.take()));
+        }
+        assert_eq!(grown(&rows, &all_rows(&w)), BTreeMap::new(), "a held read stores nothing: {n:?}");
+        assert!(n["wide"] <= 2 * n["narrow"], "held over 2,000 members <= 2x over 10: statements {n:?}");
+        // a new member of value 0: the slice changes, the total does not
+        let extra = w.cell(TEMP, &[("region", text("wide")), ("station", text("s99999"))]);
+        w.publish(&extra, "0", &t(20, 0));
+        w.clock.set(&c(3));
+        let rows = all_rows(&w);
+        for reader in ["first reader", "next reader"] {
+            let (wire, e) = wired(&w, mesh);
+            assert_eq!(e.get_cell_current(&total("wide"), &c(3)).unwrap(), held["wide"], "{reader}: early cutoff");
+            n.insert(reader, total_of(&wire.take()));
+        }
+        let wrote = grown(&rows, &all_rows(&w));
+        assert_eq!(wrote.get("receipts"), None, "nothing signed: {wrote:?}");
+        assert_eq!(wrote.get("computed_versions"), None, "no version: {wrote:?}");
+        assert!(n["next reader"] <= 2 * n["narrow"], "the next reader after an equal member: statements {n:?}");
+    });
+}
+
+fn total_of(sql: &BTreeMap<String, usize>) -> usize {
+    total(sql)
+}

@@ -304,6 +304,17 @@ struct Fresh {
     check: Option<(datumesh_store::Lineage, i64, String)>,
 }
 
+/// The lineage check of a stored computed version that a recheck found still valid and that has none (store 0.7.4):
+/// written by the request's flush, once (`put_check_if_absent`), with the lineage and born values the computation
+/// would have written.
+struct Backfill {
+    cell_id: String,
+    tx: String,
+    asof: String,
+    hash: String,
+    check: (datumesh_store::Lineage, i64, String),
+}
+
 enum State {
     /// Not looked at yet: an answer the memo dropped (a stored version it rested on changed)
     /// is rechecked first; else the store's computed version answering as of the asof.
@@ -334,6 +345,9 @@ struct Frame {
     /// validate or compute from: a check at or below it has seen every version that is in the store
     /// now. None when the store has no horizon (or the request stores nothing).
     seq0: Option<i64>,
+    /// The stored version this frame found has no lineage check row (store 0.7.4): a recheck that keeps it
+    /// queues the row (see [`Req::queue_backfill`]).
+    unchecked: bool,
 }
 
 /// One request: its asof, its clock reading, and what it has answered so far.
@@ -348,6 +362,8 @@ pub(crate) struct Req<'e> {
     /// Slices read, by (asof, slice id).
     slices: HashMap<(String, String), Arc<SliceRead>>,
     fresh: Vec<Fresh>,
+    /// The lineage checks to write for stored versions found fresh that have none (see [`Backfill`]).
+    backfill: Vec<Backfill>,
     /// The slices the request read fresh, by entry: their manifests and member-set rows are
     /// written by [`Req::flush`] under the engine's manifest policy.
     slice_reads: BTreeMap<String, Arc<SliceRead>>,
@@ -443,6 +459,7 @@ impl<'e> Req<'e> {
             done: HashMap::new(),
             slices: HashMap::new(),
             fresh: Vec::new(),
+            backfill: Vec::new(),
             slice_reads: BTreeMap::new(),
             declarations: HashMap::new(),
             learned: Vec::new(),
@@ -742,6 +759,7 @@ impl<'e> Req<'e> {
             pending: Vec::new(),
             floor: 0,
             seq0: None,
+            unchecked: false,
         }];
         let mut on_stack: HashSet<String> = HashSet::from([key(&root.asof, &root.id)]);
         loop {
@@ -774,6 +792,7 @@ impl<'e> Req<'e> {
                     pending: Vec::new(),
                     floor: 0,
                     seq0: None,
+                    unchecked: false,
                 });
                 continue;
             }
@@ -1048,6 +1067,7 @@ impl<'e> Req<'e> {
             }
             Err(e) => return Err(StoreError::new("held_check", e).into()),
         };
+        f.unchecked = version.is_some() && check.is_none();
         f.state = match version {
             Some(v) => {
                 let cand = self.eng.parsed(&v.receipt_hash, &bytes)?;
@@ -1163,6 +1183,33 @@ impl<'e> Req<'e> {
         }
     }
 
+    /// Queues the lineage check of the stored version `r`, which frame `f` kept on a recheck (it validated, or
+    /// early cutoff kept it), when the version has none: built as the computation builds it ([`Req::check_for`]),
+    /// born at the frame's horizon, and written by the flush. Nothing for a read as of a past time or a scenario,
+    /// nor where `check_for` gives none (a dependent or scoped cell, a lineage not known).
+    fn queue_backfill(
+        &mut self,
+        f: &Frame,
+        r: &datumesh_core::Receipt,
+        lin: Option<&Lin>,
+        names: &Names,
+        licences: &[String],
+        dependent: bool,
+    ) {
+        if !f.unchecked || !self.current || self.scope.is_some() {
+            return;
+        }
+        if let Some(check) = Self::check_for(f, lin, names, licences, dependent, false) {
+            self.backfill.push(Backfill {
+                cell_id: f.id.clone(),
+                tx: r.tx().to_string(),
+                asof: r.asof().to_string(),
+                hash: r.hash().to_string(),
+                check,
+            });
+        }
+    }
+
     /// The lineage check written with a new computed version of frame `f` (none for a dependent
     /// function, a scenario, a lineage not known, or a frame with no horizon).
     fn check_for(
@@ -1180,12 +1227,17 @@ impl<'e> Req<'e> {
         let born = f.seq0?;
         let named: Vec<(&String, &String)> =
             names.iter().filter(|((_, a), _)| a.is_none()).map(|((n, _), h)| (n, h)).collect();
+        // The licences as a set (CONTRACT-freshness-walk section 2): each distinct licence once, sorted. The licence
+        // judgment depends on the set only.
+        let mut input_licences = licences.to_vec();
+        input_licences.sort();
+        input_licences.dedup();
         let lineage = datumesh_store::Lineage {
             fns: lin.fns.iter().cloned().collect(),
             names: named.iter().map(|(n, _)| (*n).clone()).collect(),
             name_fns: named.iter().map(|(_, h)| (*h).clone()).collect(),
             hosts: lin.hosts.iter().cloned().collect(),
-            input_licences: licences.to_vec(),
+            input_licences,
         };
         Some((lineage, born, f.asof.clone()))
     }
@@ -1238,6 +1290,11 @@ impl<'e> Req<'e> {
         let facts = self.facts(&read, names);
         let r = &cand.receipt;
         self.record_checked(f, r)?;
+        if f.unchecked {
+            let licences = self.licences(&read)?;
+            let dependent = self.asof_dependent(f);
+            self.queue_backfill(f, r, facts.lin.as_ref(), &facts.names, &licences, dependent);
+        }
         Ok(Step::Done(Done::Value(self.kept(
             f,
             facts,
@@ -1968,6 +2025,7 @@ impl<'e> Req<'e> {
             // The stored version stands for this answer: its check is moved as a recheck's is.
             if cand.as_ref().is_some_and(|c| c.receipt.hash() == p.receipt.hash()) {
                 self.record_checked(f, &p.receipt)?;
+                self.queue_backfill(f, &p.receipt, facts.lin.as_ref(), &facts.names, &licences, how.dependent);
             }
             let r = &p.receipt;
             return Ok(Arc::new(Ans {
@@ -2269,6 +2327,7 @@ impl<'e> Req<'e> {
     pub(crate) fn flush(&mut self) -> Result<(), EngineError> {
         if self.scope.is_some() {
             self.fresh.clear();
+            self.backfill.clear();
             self.slice_reads.clear();
             return Ok(());
         }
@@ -2280,6 +2339,7 @@ impl<'e> Req<'e> {
         }
         if self.stores_nothing() {
             self.fresh.clear();
+            self.backfill.clear();
             self.slice_reads.clear();
             return Ok(());
         }
@@ -2334,6 +2394,15 @@ impl<'e> Req<'e> {
                         "another computed receipt is recorded for this cell at the same tx and asof; kept that one");
                 }
                 Err(e) => return Err(StoreError::new("put_computed", e).into()),
+            }
+        }
+        // The checks of stored versions that have none, once each (`ON CONFLICT DO NOTHING` in the store; an
+        // older store has no checks and refuses the call).
+        for b in std::mem::take(&mut self.backfill) {
+            let (lineage, born, born_asof) = &b.check;
+            match self.eng.store.put_check_if_absent(&b.cell_id, &b.tx, &b.asof, &b.hash, lineage, (*born, born_asof)) {
+                Ok(()) | Err(datumesh_store::Error::Unsupported(_)) => {}
+                Err(e) => return Err(StoreError::new("put_check_if_absent", e).into()),
             }
         }
         self.fresh.clear();

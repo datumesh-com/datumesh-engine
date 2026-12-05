@@ -365,6 +365,9 @@ pub(crate) struct Req<'e> {
     closures: HashMap<String, Arc<HashSet<String>>>,
     /// A current read (CONTRACT-guard-patch G10): stores as one, whatever its asof.
     current: bool,
+    /// The order number horizon of the store, taken once for the request (see [`Frame::seq0`]): taken
+    /// before any frame reads, it is at or below every frame's reads, so a check against it is conservative.
+    horizon: Option<Option<i64>>,
 }
 
 /// How an input of a version compares as of the asof.
@@ -447,6 +450,7 @@ impl<'e> Req<'e> {
             scope: None,
             closures: HashMap::new(),
             current: false,
+            horizon: None,
         }
     }
 
@@ -1000,7 +1004,8 @@ impl<'e> Req<'e> {
             cell: f.cell.clone(),
             inputs: facts.inputs,
             memo: facts.memo,
-            lin: facts.lin,
+            // An asof-dependent answer is not judged by a lineage check: its readers walk it.
+            lin: if self.asof_dependent(f) { None } else { facts.lin },
         })
     }
 
@@ -1012,19 +1017,47 @@ impl<'e> Req<'e> {
     /// The store's computed version answering as of the asof, to validate; else evaluate.
     /// An asof-dependent function's version is reused only as of its own asof.
     fn store_frame(&mut self, f: &mut Frame) -> Result<Step, EngineError> {
-        let found = self
-            .eng
-            .store
-            .computed_asof_with_receipt(&f.id, &f.asof)
-            .map_err(|e| StoreError::new("computed_asof", e))?;
-        f.state = match found {
-            Some((v, bytes)) => {
+        // The version answering as of the asof and its check, in one statement (store 0.7.4); a store without
+        // checks answers with the version alone (the walk judges it).
+        let (version, check, bytes) = match self.eng.store.held_check(&f.id, &f.asof) {
+            Ok(Some((v, check))) => {
+                let bytes = self
+                    .eng
+                    .store
+                    .receipt(&v.receipt_hash)
+                    .ok_or_else(|| {
+                        StoreError::new(
+                            "receipt",
+                            datumesh_store::Error::NotFound { what: "receipt", key: v.receipt_hash.clone() },
+                        )
+                    })?
+                    .into_owned();
+                (Some(v), check, bytes)
+            }
+            Ok(None) => (None, None, Vec::new()),
+            Err(datumesh_store::Error::Unsupported(_)) => {
+                let found = self
+                    .eng
+                    .store
+                    .computed_asof_with_receipt(&f.id, &f.asof)
+                    .map_err(|e| StoreError::new("computed_asof", e))?;
+                match found {
+                    Some((v, bytes)) => (Some(v), None, bytes.into_owned()),
+                    None => (None, None, Vec::new()),
+                }
+            }
+            Err(e) => return Err(StoreError::new("held_check", e).into()),
+        };
+        f.state = match version {
+            Some(v) => {
                 let cand = self.eng.parsed(&v.receipt_hash, &bytes)?;
                 if self.asof_dependent(f) && cand.receipt.asof() != f.asof {
                     State::Eval { cand: None }
                 } else {
-                    if let Some(a) = self.held_ans(f, &v, &cand)? {
-                        return Ok(Step::Done(Done::Value(a)));
+                    if let Some(row) = &check {
+                        if let Some(a) = self.held_ans(f, &cand, row)? {
+                            return Ok(Step::Done(Done::Value(a)));
+                        }
                     }
                     if self.scope.is_none() && self.current && f.seq0.is_none() {
                         f.seq0 = self.horizon()?;
@@ -1039,12 +1072,17 @@ impl<'e> Req<'e> {
 
     /// The order number horizon of the store (see [`Frame::seq0`]); none when the store has no
     /// horizon (a store before 0.7.4).
-    fn horizon(&self) -> Result<Option<i64>, EngineError> {
-        match self.eng.store.seq_horizon() {
-            Ok(h) => Ok(Some(h)),
-            Err(datumesh_store::Error::Unsupported(_)) => Ok(None),
-            Err(e) => Err(StoreError::new("seq_horizon", e).into()),
+    fn horizon(&mut self) -> Result<Option<i64>, EngineError> {
+        if let Some(h) = self.horizon {
+            return Ok(h);
         }
+        let h = match self.eng.store.seq_horizon() {
+            Ok(h) => Some(h),
+            Err(datumesh_store::Error::Unsupported(_)) => None,
+            Err(e) => return Err(StoreError::new("seq_horizon", e).into()),
+        };
+        self.horizon = Some(h);
+        Ok(h)
     }
 
     /// The held answer of the stored computed version `v` (its receipt `cand`), when its lineage check
@@ -1054,15 +1092,15 @@ impl<'e> Req<'e> {
     /// a read as of an instant before that check, or one of the past, uses the version's born values.
     /// The check and the high-water are read as of the asof: a write recorded later than the check, or
     /// later in order, is not in the check, so the walk decides. Nothing is stored. `None`: walk it.
-    fn held_ans(&mut self, f: &Frame, v: &datumesh_store::Version, cand: &Parsed) -> Result<Option<Arc<Ans>>, EngineError> {
+    fn held_ans(
+        &mut self,
+        f: &Frame,
+        cand: &Parsed,
+        row: &datumesh_store::CheckRow,
+    ) -> Result<Option<Arc<Ans>>, EngineError> {
         if self.scope.is_some() || self.asof_dependent(f) {
             return Ok(None);
         }
-        let row = match self.eng.store.held_check(&f.id, &v.tx, &v.asof) {
-            Ok(Some(row)) => row,
-            Ok(None) | Err(datumesh_store::Error::Unsupported(_)) => return Ok(None),
-            Err(e) => return Err(StoreError::new("held_check", e).into()),
-        };
         let moved = f.asof.as_str() >= row.checked_recorded.as_str();
         let (seq, rec) = if moved {
             (row.checked_seq, row.checked_recorded.as_str())
@@ -1087,17 +1125,10 @@ impl<'e> Req<'e> {
         if !self.entitled_with(f, &row.lineage.input_licences, r)? {
             return Ok(None);
         }
-        let names: Names = row
-            .lineage
-            .names
-            .iter()
-            .zip(&row.lineage.name_fns)
-            .map(|(n, h)| ((n.clone(), None), h.clone()))
-            .collect();
-        let lin = Lin {
-            fns: row.lineage.fns.iter().cloned().collect(),
-            hosts: row.lineage.hosts.iter().cloned().collect(),
-        };
+        let names: Names =
+            row.lineage.names.iter().zip(&row.lineage.name_fns).map(|(n, h)| ((n.clone(), None), h.clone())).collect();
+        let lin =
+            Lin { fns: row.lineage.fns.iter().cloned().collect(), hosts: row.lineage.hosts.iter().cloned().collect() };
         // Not memoised: its inputs are not listed (the memo's dependents index takes them from them), so an
         // answer resting on it is not memoised either.
         Ok(Some(Arc::new(Ans {
@@ -1147,7 +1178,8 @@ impl<'e> Req<'e> {
         }
         let lin = lin?;
         let born = f.seq0?;
-        let named: Vec<(&String, &String)> = names.iter().filter(|((_, a), _)| a.is_none()).map(|((n, _), h)| (n, h)).collect();
+        let named: Vec<(&String, &String)> =
+            names.iter().filter(|((_, a), _)| a.is_none()).map(|((n, _), h)| (n, h)).collect();
         let lineage = datumesh_store::Lineage {
             fns: lin.fns.iter().cloned().collect(),
             names: named.iter().map(|(n, _)| (*n).clone()).collect(),
@@ -1668,7 +1700,10 @@ impl<'e> Req<'e> {
                     } else {
                         join_lin(
                             &mut lin,
-                            Some(&Lin { fns: BTreeSet::from([s.fn_hash.clone()]), hosts: BTreeSet::from([host_of(&s.fn_name)]) }),
+                            Some(&Lin {
+                                fns: BTreeSet::from([s.fn_hash.clone()]),
+                                hosts: BTreeSet::from([host_of(&s.fn_name)]),
+                            }),
                         );
                     }
                     inputs.push(Use::Slice(s.clone()));
@@ -1949,7 +1984,7 @@ impl<'e> Req<'e> {
                 cell: f.cell.clone(),
                 inputs: facts.inputs,
                 memo,
-                lin: facts.lin,
+                lin: if how.dependent { None } else { facts.lin },
             }));
         }
         // Licence inheritance (SPEC 8.5): the licence of the receipt to be issued now, or a
@@ -1975,7 +2010,7 @@ impl<'e> Req<'e> {
                 cell: f.cell.clone(),
                 inputs: facts.inputs,
                 memo: false,
-                lin: facts.lin,
+                lin: if how.dependent { None } else { facts.lin },
             }));
         }
         let summary = match &self.eng.summary {
@@ -2026,7 +2061,7 @@ impl<'e> Req<'e> {
             cell: f.cell.clone(),
             inputs: facts.inputs,
             memo,
-            lin: facts.lin,
+            lin: if how.dependent { None } else { facts.lin },
         }))
     }
 
@@ -2282,7 +2317,9 @@ impl<'e> Req<'e> {
             let written = match &f.check {
                 Some((lineage, born, born_asof)) => {
                     match self.eng.store.put_computed_checked(&f.cell_id, &f.tx, &f.hash, lineage, (*born, born_asof)) {
-                        Err(datumesh_store::Error::Unsupported(_)) => self.eng.store.put_computed(&f.cell_id, &f.tx, &f.hash),
+                        Err(datumesh_store::Error::Unsupported(_)) => {
+                            self.eng.store.put_computed(&f.cell_id, &f.tx, &f.hash)
+                        }
                         r => r,
                     }
                 }

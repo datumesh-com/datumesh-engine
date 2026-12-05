@@ -560,6 +560,15 @@ fn a_stored_slice_is_read_without_receipt_bytes() {
     let r = receipt_of(&e.get(&north(&w, TOTAL), Some(&t(20, 0))).unwrap());
     assert_eq!(r.value(), &num(&(0..50).sum::<i32>().to_string()));
     let sql = wire.take();
-    assert_eq!(common::wire::matching(&sql, "r.bytes"), 1, "only the computed version's lookup: {sql:#?}");
+    // Since the freshness walk the computed version's lookup and its receipt bytes are two
+    // statements (held_check, then the receipt by hash), so no lookup joins the bytes in.
+    assert_eq!(common::wire::matching(&sql, "r.bytes"), 0, "{sql:#?}");
+    // The receipt reads by hash: the computed version's own, plus one per member for its
+    // licence (since 529a279, the same on main), none of them a scan of the members' bytes.
+    assert_eq!(
+        common::wire::matching(&sql, "SELECT bytes FROM receipts"),
+        1 + 50,
+        "only the computed version's lookup: {sql:#?}"
+    );
     assert_eq!(common::wire::matching(&sql, "m.bytes"), 0, "{sql:#?}");
 }

@@ -234,7 +234,7 @@ fn an_unrelated_write_leaves_a_held_read_cheap() {
         let held = hold(&w, &[1, DEEPEST]);
         w.clock.set(&c(2));
         let (shallow, _, _) = held_read(&w, 1);
-        let other = w.cell(OTHER, &vec![("k", num("1"))]);
+        let other = w.cell(OTHER, &[("k", num("1"))]);
         w.publish(&other, "5", &t(20, 0));
         // and a computed cell outside the graph, written by an earlier request
         w.clock.set(&c(3));

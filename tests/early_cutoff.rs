@@ -189,7 +189,11 @@ fn after_a_cutoff_the_unchanged_readers_are_rechecked_from_memory() {
     // The store's computed versions: looked up for the child only (the others are rechecked
     // from memory); stored versions: for s only; nothing written.
     assert_eq!(common::wire::matching(&sql, "FROM computed_versions"), 1, "only the child's: {sql:#?}");
-    assert_eq!(common::wire::matching(&sql, "FROM versions"), 2, "s's version and those after it: {sql:#?}");
+    // "FROM versions" also matches "FROM versions_seq": the order number read once for the
+    // computation (freshness walk, CONTRACT-freshness-walk), which is not a version lookup.
+    let seq = common::wire::matching(&sql, "FROM versions_seq");
+    assert_eq!(seq, 1, "the order number, read once: {sql:#?}");
+    assert_eq!(common::wire::matching(&sql, "FROM versions") - seq, 2, "s's version and those after it: {sql:#?}");
     assert_eq!(common::wire::matching(&sql, "INSERT"), 0, "{sql:#?}");
     // And the names: the top's, then each one read (p19 .. p1, the child, s), once each (each
     // binding comes with its start: no other name query).
@@ -200,7 +204,10 @@ fn after_a_cutoff_the_unchanged_readers_are_rechecked_from_memory() {
     assert_eq!(common::wire::matching(&sql, "_lock_shared"), 1, "one barrier statement: {sql:#?}");
     assert_eq!(common::wire::matching(&sql, "unlock_shared"), 0, "nothing to unlock: {sql:#?}");
     let barrier: usize = sql.iter().filter(|(q, _)| q.contains("_lock_shared")).map(|(_, n)| n).sum();
-    assert_eq!(sql.values().sum::<usize>() - barrier, 25, "nothing else: {sql:#?}");
+    // 25 before the freshness walk (22 names, the child's computed version, s's two version
+    // statements); the walk adds four for the child: its lineage check against function_marks,
+    // its receipt bytes by hash, and the order-number horizon (versions_seq and the snapshot).
+    assert_eq!(sql.values().sum::<usize>() - barrier, 25 + 4, "nothing else: {sql:#?}");
     assert_eq!(e.memo_stats().stale, 0);
     w.verify_all_issued(&e, "early_cutoff_recheck");
 }

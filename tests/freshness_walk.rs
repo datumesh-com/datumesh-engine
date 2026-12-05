@@ -63,7 +63,9 @@ fn m_args(m: u32) -> Vec<(&'static str, datumesh_core::Scalar)> {
 fn world(months: u32) -> World {
     let mut w = World::new();
     w.stored_fn(RATE, &[("m", N)]);
-    w.stored_fn(OTHER, &[("m", N)]);
+    // OTHER must be a different function, not RATE under a second name: a descriptor's hash does not
+    // include the name, so an identical declaration would bind both names to one function.
+    w.stored_fn(OTHER, &[("k", N)]);
     w.native_fn(CHAIN, &[CHAIN, RATE], &[("m", N)], |c, i, _| {
         let m = int(c.args["m"].scalar().unwrap());
         let r = i.read(RATE, &args(&[("m", num(&m.to_string()))]))?;
@@ -232,7 +234,7 @@ fn an_unrelated_write_leaves_a_held_read_cheap() {
         let held = hold(&w, &[1, DEEPEST]);
         w.clock.set(&c(2));
         let (shallow, _, _) = held_read(&w, 1);
-        let other = w.cell(OTHER, &m_args(1));
+        let other = w.cell(OTHER, &vec![("k", num("1"))]);
         w.publish(&other, "5", &t(20, 0));
         // and a computed cell outside the graph, written by an earlier request
         w.clock.set(&c(3));

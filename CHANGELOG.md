@@ -2,6 +2,13 @@
 
 All notable changes to `datumesh-engine`.
 
+## 0.8.0
+
+Minor: the units, integer, year and month types (CONTRACT-units-year-integer 6.3). Requires datumesh-core 0.4.0, datumesh-store 0.8.0 (migrations 21 and 17) and datumesh-formula 0.8.0 (its engine tests). A later type of core is additive, as core's `Type` and `Scalar` are `#[non_exhaustive]` from 0.4.0.
+
+- **Slices of integers, years and months.** An integer key is ordered and enumerated as a number (a range with no extent: every integer in it). A year key is ordered by its text and enumerated yearly, a month key by its text and enumerated monthly (a range with no extent). `slice.rs` `cmp_lexical` and `enumerate` carry the three types.
+- **The asof default.** The engine takes no argument default of its own: the asof default of a year or month is resolved by the formula's call (SPEC 16.7), so the engine changes nothing there.
+
 ## 0.7.0
 
 Requires datumesh-store 0.7.0 (the listing release, CONTRACT-http-listing.md). No change of behaviour or API in the

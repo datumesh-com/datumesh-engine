@@ -162,3 +162,7 @@ required-features = ["native-test"]
 [[test]]
 name = "engine_062_review"
 required-features = ["native-test"]
+
+[[test]]
+name = "freshness_walk"
+required-features = ["native-test"]

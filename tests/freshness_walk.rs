@@ -1,0 +1,486 @@
+//! The freshness walk (item 8; RULINGS-2026-11-30 "3 Dec, later: item 8 reproduced", items 3, 4 and 6;
+//! CONTRACT-freshness-walk.md). Written first: the tests marked FAILS fail on engine 0.7.0.
+//!
+//! Engine 0.7.0 decides whether a held computed version is still fresh by walking its whole transitive
+//! input graph: for every computed cell under it, the store's computed version is read and its receipt
+//! parsed and hashed, and every stored input is read with its next-version bound (REPORT-item8-diagnosis.md
+//! section 1). In a process whose memo is empty (a CLI read, a mesh after a restart, after the memo is
+//! cleared, a past-time read on a mesh) a read of a held cell therefore costs work that grows with the
+//! data under it. The user's standing rule: a public request causes no work or storage that grows with
+//! the data.
+//!
+//! The case: `rate(m)` stored for m = 0..=240; `chain(m) = chain(m - 1) + rate(m)` (chain(0) = rate(0));
+//! `top(m) = chain(m) + 100`. top(m)'s graph holds m + 2 computed cells and m + 1 stored ones, as the
+//! loan book's `cft(m)` holds about 100 m (item8/handover). Costs are counted in store statements
+//! (the wire counter of common/wire.rs), not wall time, so CI is stable. Every "fresh engine" is a new
+//! `Engine` on the same database: an empty memo and receipt cache, as a new CLI process or a mesh after
+//! a restart.
+//!
+//! The requirements:
+//! * item 3: a held computed cell's read costs the same at any depth: held at month 240 <= 2x held at
+//!   month 1, and a held read's statement count does not grow with the month;
+//! * item 4: a new read costs in proportion to the cells it adds: arm A's cost a read (read top(m) when
+//!   top(m - 1) is held) at month 240 is within 20% of month 10's;
+//! * item 6: answers and receipts unchanged (byte-identical to engine 0.7.0's; the receipt hashes pinned
+//!   below were made by 0.7.0), and a public request still causes no storage that grows with the data;
+//!   what a first read after a write costs and writes is pinned;
+//! * the mesh path: a current request with the mesh's settings (`store_past_reads(false)`,
+//!   `get_cell_current`) for a deep held cell, after a restart (a fresh engine) or with the memo
+//!   cleared, and a past-time request, cost statements independent of depth.
+//!
+//! Not pinned here (left to the implementer, CONTRACT-freshness-walk.md): which design, and the exact
+//! constant. A design that answers a held read in a fixed number of statements passes every test.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use common::wire::{matching, Wire};
+use common::*;
+use datumesh_core::Cell;
+use datumesh_engine::{Answer, Engine, EngineBuilder};
+
+const RATE: &str = "rates.example.org/rate";
+const OTHER: &str = "rates.example.org/other";
+const CHAIN: &str = "calc.example.net/chain";
+const TOP: &str = "calc.example.net/top";
+const N: &str = r#"{"type":"number","unit":"1","valid":false}"#;
+
+/// The months the tests read at.
+const DEEPEST: u32 = 240;
+
+/// Day `d` of January 2026 at midnight: the clock of the reads (after every tx of the case).
+fn c(day: u32) -> String {
+    format!("2026-01-{day:02}T00:00:00.000000Z")
+}
+
+fn m_args(m: u32) -> Vec<(&'static str, datumesh_core::Scalar)> {
+    vec![("m", num(&m.to_string()))]
+}
+
+/// rate(m) = m mod 7 + 1, published at t(10, 0) for m = 0..=months; chain and top as above.
+fn world(months: u32) -> World {
+    let mut w = World::new();
+    w.stored_fn(RATE, &[("m", N)]);
+    w.stored_fn(OTHER, &[("m", N)]);
+    w.native_fn(CHAIN, &[CHAIN, RATE], &[("m", N)], |c, i, _| {
+        let m = int(c.args["m"].scalar().unwrap());
+        let r = i.read(RATE, &args(&[("m", num(&m.to_string()))]))?;
+        if m == 0 {
+            return Ok(r);
+        }
+        Ok(add(&i.read(CHAIN, &args(&[("m", num(&(m - 1).to_string()))]))?, &r))
+    });
+    w.native_fn(TOP, &[CHAIN], &[("m", N)], |c, i, _| {
+        let m = int(c.args["m"].scalar().unwrap());
+        Ok(add(&i.read(CHAIN, &args(&[("m", num(&m.to_string()))]))?, &num("100")))
+    });
+    for m in 0..=months {
+        let cell = w.cell(RATE, &m_args(m));
+        w.publish(&cell, &(m % 7 + 1).to_string(), &t(10, 0));
+    }
+    w
+}
+
+/// chain(m)'s value: the sum of rate(0..=m).
+fn chain_value(m: u32) -> u32 {
+    (0..=m).map(|k| k % 7 + 1).sum()
+}
+
+/// A fresh engine (empty memo and caches) whose store's statements are counted.
+fn wired(w: &World, f: impl FnOnce(EngineBuilder) -> EngineBuilder) -> (Wire, Arc<Engine>) {
+    let wire = Wire::start(&w.db().config);
+    let store: Arc<dyn datumesh_store::Store + Send + Sync> = Arc::new(wire.store());
+    let b = Engine::builder(store, MESH)
+        .signing_key(key_for(MESH))
+        .clock(Arc::new(w.clock.clone()))
+        .runtime(Arc::new(SharedNative(w.native.clone())));
+    let e = Arc::new(f(b).build().unwrap());
+    w.engines.lock().unwrap().push(Arc::downgrade(&e));
+    wire.take();
+    (wire, e)
+}
+
+/// The mesh's engine settings (http `mesh.rs`: past reads store nothing).
+fn mesh_settings(b: EngineBuilder) -> EngineBuilder {
+    b.store_past_reads(false)
+}
+
+fn total(sql: &BTreeMap<String, usize>) -> usize {
+    sql.values().sum()
+}
+
+fn writes(sql: &BTreeMap<String, usize>) -> usize {
+    matching(sql, "INSERT") + matching(sql, "UPDATE ") + matching(sql, "DELETE")
+}
+
+/// The rows of every table of the database, by table: storage, whatever table a fix adds.
+fn all_rows(w: &World) -> BTreeMap<String, i64> {
+    let mut c = w.db().client();
+    let tables: Vec<String> = c
+        .query("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename", &[])
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    tables
+        .into_iter()
+        .map(|t| {
+            let n: i64 = c.query_one(&format!("SELECT count(*) FROM \"{t}\""), &[]).unwrap().get(0);
+            (t, n)
+        })
+        .collect()
+}
+
+/// The tables whose row count changed, with the change.
+fn grown(before: &BTreeMap<String, i64>, after: &BTreeMap<String, i64>) -> BTreeMap<String, i64> {
+    after
+        .iter()
+        .filter_map(|(t, n)| {
+            let d = n - before.get(t).copied().unwrap_or(0);
+            (d != 0).then(|| (t.clone(), d))
+        })
+        .collect()
+}
+
+/// The receipt hash of the store's latest computed version of `cell`.
+fn version_hash(w: &World, cell: &Cell) -> String {
+    w.db()
+        .client()
+        .query_one(
+            "SELECT receipt_hash FROM computed_versions WHERE cell_id = $1 ORDER BY tx DESC, asof DESC LIMIT 1",
+            &[&cell.id()],
+        )
+        .unwrap()
+        .get(0)
+}
+
+/// Holds top(m) for every m of `ms` (the clock at c(1)), with an engine of its own; returns the answers.
+fn hold(w: &World, ms: &[u32]) -> BTreeMap<u32, Answer> {
+    w.clock.set(&c(1));
+    let e = w.engine();
+    ms.iter().map(|&m| (m, e.get(&w.cellref(TOP, &m_args(m)), None).unwrap())).collect()
+}
+
+/// A held read of top(m) in a fresh engine (a CLI `get`, current): (statements, answer).
+fn held_read(w: &World, m: u32) -> (usize, Answer, BTreeMap<String, usize>) {
+    let (wire, e) = wired(w, |b| b);
+    let a = e.get(&w.cellref(TOP, &m_args(m)), None).unwrap();
+    let sql = wire.take();
+    (total(&sql), a, sql)
+}
+
+// ---- item 3: a held read costs the same at any depth ----------------------------------------------
+
+/// FAILS on 0.7.0: the held read walks top(m)'s graph (about 2 statements a computed cell and 2 a stored one).
+#[test]
+fn a_held_read_costs_the_same_at_any_depth() {
+    on_thread(900, || {
+        let w = world(DEEPEST);
+        let ms = [1, 60, 120, DEEPEST];
+        let held = hold(&w, &ms);
+        w.clock.set(&c(2));
+        let rows = all_rows(&w);
+        let mut n = BTreeMap::new();
+        for m in ms {
+            let (count, a, _) = held_read(&w, m);
+            assert_eq!(a, held[&m], "top({m}): the held answer, byte for byte");
+            assert_eq!(receipt_of(&a).value(), &num(&(chain_value(m) + 100).to_string()));
+            n.insert(m, count);
+        }
+        assert_eq!(grown(&rows, &all_rows(&w)), BTreeMap::new(), "a held read stores nothing");
+        assert!(n[&DEEPEST] <= 2 * n[&1], "held at month 240 <= 2x held at month 1: statements {n:?}");
+        assert!(
+            n[&120] <= n[&60] && n[&DEEPEST] <= n[&60],
+            "a held read's statement count does not grow with the month: {n:?}"
+        );
+    });
+}
+
+/// The same for a read as of a time after the version and before the clock (a past read, as the local
+/// command makes with `--asof`). FAILS on 0.7.0.
+#[test]
+fn a_held_read_as_of_a_past_time_costs_the_same_at_any_depth() {
+    on_thread(900, || {
+        let w = world(DEEPEST);
+        let ms = [1, 60, DEEPEST];
+        let held = hold(&w, &ms);
+        w.clock.set(&c(3));
+        let rows = all_rows(&w);
+        let past = c(2);
+        let mut n = BTreeMap::new();
+        for m in ms {
+            let (wire, e) = wired(&w, |b| b);
+            let a = e.get(&w.cellref(TOP, &m_args(m)), Some(&past)).unwrap();
+            assert_eq!(a, held[&m], "top({m}) as of {past}: the held answer");
+            n.insert(m, total(&wire.take()));
+        }
+        assert_eq!(grown(&rows, &all_rows(&w)), BTreeMap::new(), "a past held read stores nothing");
+        assert!(n[&DEEPEST] <= 2 * n[&1], "past held read, month 240 <= 2x month 1: {n:?}");
+        assert!(n[&DEEPEST] <= n[&60], "does not grow with the month: {n:?}");
+    });
+}
+
+/// An unrelated write (a stored cell outside the graph) leaves a held read as cheap as before: on a mesh
+/// some write happens between almost any two reads. FAILS on 0.7.0 (the walk), and fails a design whose
+/// fast path needs a store-wide marker that has not moved.
+#[test]
+fn an_unrelated_write_leaves_a_held_read_cheap() {
+    on_thread(900, || {
+        let w = world(DEEPEST);
+        let held = hold(&w, &[1, DEEPEST]);
+        w.clock.set(&c(2));
+        let (shallow, _, _) = held_read(&w, 1);
+        let other = w.cell(OTHER, &m_args(1));
+        w.publish(&other, "5", &t(20, 0));
+        // and a computed cell outside the graph, written by an earlier request
+        w.clock.set(&c(3));
+        w.engine().get(&w.cellref(TOP, &m_args(0)), None).unwrap();
+        w.clock.set(&c(4));
+        let rows = all_rows(&w);
+        let (deep, a, sql) = held_read(&w, DEEPEST);
+        assert_eq!(a, held[&DEEPEST]);
+        assert_eq!(writes(&sql), 0, "{sql:#?}");
+        assert_eq!(grown(&rows, &all_rows(&w)), BTreeMap::new());
+        assert!(deep <= 2 * shallow, "held top(240) after unrelated writes: {deep} statements, top(1) {shallow}");
+    });
+}
+
+// ---- item 4: a new read costs in proportion to the cells it adds ----------------------------------
+
+/// Arm A: top(m) read in a fresh engine when top(m - 1) (and so everything under it) is held. Each such
+/// read adds the same cells, chain(m) and top(m). FAILS on 0.7.0 (the walk of the held part).
+#[test]
+fn a_new_read_costs_in_proportion_to_the_cells_it_adds() {
+    on_thread(900, || {
+        let w = world(DEEPEST);
+        w.clock.set(&c(1));
+        let setup = w.engine();
+        let mut n = BTreeMap::new();
+        let mut added = BTreeMap::new();
+        for m in [10, 60, 120, DEEPEST] {
+            setup.get(&w.cellref(TOP, &m_args(m - 1)), None).unwrap();
+            let rows = all_rows(&w);
+            let (wire, e) = wired(&w, |b| b);
+            let a = e.get(&w.cellref(TOP, &m_args(m)), None).unwrap();
+            assert_eq!(receipt_of(&a).value(), &num(&(chain_value(m) + 100).to_string()));
+            n.insert(m, total(&wire.take()));
+            added.insert(m, grown(&rows, &all_rows(&w)));
+        }
+        // the same rows at every month: two computed versions and their receipts (whatever else a fix writes
+        // with a version, the same amount at every month)
+        let first = added[&10].clone();
+        assert_eq!(first.get("computed_versions"), Some(&2), "{first:?}");
+        assert_eq!(first.get("receipts"), Some(&2), "{first:?}");
+        for (m, a) in &added {
+            assert_eq!(a, &first, "the rows a new read adds at month {m} are month 10's");
+        }
+        let (lo, hi) = (n[&10] as f64, n[&DEEPEST] as f64);
+        assert!(hi <= 1.2 * lo && lo <= 1.2 * hi, "arm A, statements a read, month 10 vs 240 within 20%: {n:?}");
+    });
+}
+
+// ---- item 6: answers, receipts, storage; the first read after a write -----------------------------
+
+/// Receipt hashes made by engine 0.7.0 for this case (top(240) and chain(120) held at c(1); top(240) after
+/// rate(230) is corrected to 9 at t(20, 0), read at c(2)). Byte-identical receipts give identical hashes.
+const TOP240_HASH: &str = "f13dcca8ff0b66362721f12f68d51a2d4e8b2c34c07f7e2e2cb3c428da526b4f";
+const CHAIN120_HASH: &str = "8e9a223edb8ae6828ed90a5680c9cdfe7828aeef88130308f27ab4a1aaf5257e";
+const TOP240_AFTER_WRITE_HASH: &str = "0641795ddde573684309756dddac221d2457767dca8f5f1cad3fbc2d5a60d785";
+
+#[test]
+fn answers_and_receipts_are_byte_identical_to_engine_0_7_0() {
+    on_thread(900, || {
+        let w = world(DEEPEST);
+        let held = hold(&w, &[DEEPEST]);
+        let top = w.cell(TOP, &m_args(DEEPEST));
+        let chain = w.cell(CHAIN, &m_args(120));
+        assert_eq!(version_hash(&w, &top), TOP240_HASH, "top(240)'s receipt");
+        assert_eq!(version_hash(&w, &chain), CHAIN120_HASH, "chain(120)'s receipt");
+        // a fresh engine answers with the same bytes, current and past, and the receipt verifies recomputed
+        w.clock.set(&c(3));
+        let (_, e) = wired(&w, |b| b);
+        assert_eq!(e.get(&w.cellref(TOP, &m_args(DEEPEST)), None).unwrap(), held[&DEEPEST]);
+        assert_eq!(e.get(&w.cellref(TOP, &m_args(DEEPEST)), Some(&c(2))).unwrap(), held[&DEEPEST]);
+        let fresh = w.engine();
+        let out = datumesh_core::verify(
+            &bytes_of(&held[&DEEPEST]),
+            &all_keys(),
+            Some(&*fresh as &dyn datumesh_core::Resolver),
+            None,
+        );
+        assert_eq!(out.level, Some(datumesh_core::Level::Recomputed), "{out:?}");
+        // after a write under it: the new answer, signed as 0.7.0 signs it
+        let r230 = w.cell(RATE, &m_args(230));
+        w.publish(&r230, "9", &t(20, 0));
+        w.clock.set(&c(4));
+        let (_, e) = wired(&w, |b| b);
+        let a = e.get(&w.cellref(TOP, &m_args(DEEPEST)), None).unwrap();
+        let expect = chain_value(DEEPEST) - (230 % 7 + 1) + 9 + 100;
+        assert_eq!(receipt_of(&a).value(), &num(&expect.to_string()));
+        assert_eq!(version_hash(&w, &top), TOP240_AFTER_WRITE_HASH, "top(240)'s receipt after the write");
+    });
+}
+
+/// A first read after a write under a deep held cell: what it writes is the changed cells' new versions
+/// (and nothing for the cells the write does not reach); the next reader, in a fresh engine, pays the held
+/// cost again. FAILS on 0.7.0 at the second reader (it walks again).
+#[test]
+fn the_first_read_after_a_write_writes_the_changed_cells_and_the_next_reader_pays_the_held_cost() {
+    on_thread(900, || {
+        let w = world(DEEPEST);
+        hold(&w, &[1, DEEPEST]);
+        w.clock.set(&c(2));
+        let (shallow, _, _) = held_read(&w, 1);
+        let r230 = w.cell(RATE, &m_args(230));
+        w.publish(&r230, "9", &t(20, 0));
+        w.clock.set(&c(3));
+        let rows = all_rows(&w);
+        let (first, a, _) = held_read(&w, DEEPEST);
+        let expect = chain_value(DEEPEST) - (230 % 7 + 1) + 9 + 100;
+        assert_eq!(receipt_of(&a).value(), &num(&expect.to_string()));
+        let wrote = grown(&rows, &all_rows(&w));
+        // chain(230..=240) and top(240) changed value: 12 new computed versions and receipts
+        assert_eq!(wrote.get("computed_versions"), Some(&12), "{wrote:?}");
+        assert_eq!(wrote.get("receipts"), Some(&12), "{wrote:?}");
+        eprintln!("first read after the write: {first} statements, wrote {wrote:?}");
+        // the next reader
+        let rows = all_rows(&w);
+        let (second, b, sql) = held_read(&w, DEEPEST);
+        assert_eq!(b, a);
+        assert_eq!(writes(&sql), 0);
+        assert_eq!(grown(&rows, &all_rows(&w)), BTreeMap::new());
+        assert!(second <= 2 * shallow, "the next reader: {second} statements, held top(1) {shallow}");
+    });
+}
+
+/// A correction that leaves every value equal (early cutoff keeps every version): each cell under the top
+/// is checked once, not once for each reader (the user's design, item 5). The first reader may record that
+/// it checked (bounded: no receipt, no computed version, at most one row a cell checked); the second reader,
+/// in a fresh engine, pays the held cost. FAILS on 0.7.0 (every reader walks).
+#[test]
+fn an_equal_correction_is_checked_once_not_once_for_each_reader() {
+    on_thread(900, || {
+        let w = world(DEEPEST);
+        let held = hold(&w, &[1, DEEPEST]);
+        w.clock.set(&c(2));
+        let (shallow, _, _) = held_read(&w, 1);
+        let r230 = w.cell(RATE, &m_args(230));
+        w.publish(&r230, &(230 % 7 + 1).to_string(), &t(20, 0));
+        w.clock.set(&c(3));
+        let rows = all_rows(&w);
+        let (first, a, _) = held_read(&w, DEEPEST);
+        assert_eq!(a, held[&DEEPEST], "early cutoff: the held receipt");
+        let wrote = grown(&rows, &all_rows(&w));
+        assert_eq!(wrote.get("receipts"), None, "nothing signed: {wrote:?}");
+        assert_eq!(wrote.get("computed_versions"), None, "no version: {wrote:?}");
+        let rows_written: i64 = wrote.values().sum();
+        assert!(rows_written <= 12, "at most one row a cell the write reaches (11 chains and the top): {wrote:?}");
+        eprintln!("first read after an equal correction: {first} statements, wrote {wrote:?}");
+        let rows = all_rows(&w);
+        let (second, b, sql) = held_read(&w, DEEPEST);
+        assert_eq!(b, held[&DEEPEST]);
+        assert_eq!(writes(&sql), 0);
+        assert_eq!(grown(&rows, &all_rows(&w)), BTreeMap::new());
+        assert!(second <= 2 * shallow, "the second reader: {second} statements, held top(1) {shallow}");
+    });
+}
+
+/// A read as of a time before a write is not changed by it: the write is recorded later. Answers as before,
+/// at the held cost, storing nothing. FAILS on 0.7.0 (the walk).
+#[test]
+fn a_past_read_before_a_write_is_unaffected_by_it() {
+    on_thread(900, || {
+        let w = world(DEEPEST);
+        let held = hold(&w, &[1, DEEPEST]);
+        w.clock.set(&c(2));
+        let (shallow, _, _) = held_read(&w, 1);
+        let r230 = w.cell(RATE, &m_args(230));
+        // the correction's tx is after c(1): as of c(1) + 12 h it does not exist
+        w.publish(&r230, "9", "2026-01-02T12:00:00.000000Z");
+        w.clock.set(&c(3));
+        let rows = all_rows(&w);
+        let (wire, e) = wired(&w, mesh_settings);
+        let a = e.get(&w.cellref(TOP, &m_args(DEEPEST)), Some("2026-01-01T12:00:00.000000Z")).unwrap();
+        let n = total(&wire.take());
+        assert_eq!(a, held[&DEEPEST]);
+        assert_eq!(grown(&rows, &all_rows(&w)), BTreeMap::new());
+        assert!(n <= 2 * shallow, "past read before the write: {n} statements, held top(1) {shallow}");
+    });
+}
+
+// ---- the mesh path ---------------------------------------------------------------------------------
+
+/// A current request with the mesh's settings, as http's `answer_target` makes it (`get_cell_current`),
+/// for a held cell: after a restart (a fresh engine), with the memo cleared (the mesh clears it whole at
+/// capacity), and as of a past time (never memoised on a mesh). Statements independent of depth, nothing
+/// stored. FAILS on 0.7.0.
+#[test]
+fn a_mesh_request_for_a_deep_held_cell_costs_the_same_after_a_restart_or_a_cleared_memo() {
+    on_thread(900, || {
+        let w = world(DEEPEST);
+        let held = hold(&w, &[1, DEEPEST]);
+        let top1 = w.cell(TOP, &m_args(1));
+        let top240 = w.cell(TOP, &m_args(DEEPEST));
+        w.clock.set(&c(2));
+        let arrival = c(2);
+        let rows = all_rows(&w);
+        let mut n = BTreeMap::new();
+        // after a restart
+        for (name, cell, m) in [("restart top(1)", &top1, 1), ("restart top(240)", &top240, DEEPEST)] {
+            let (wire, e) = wired(&w, mesh_settings);
+            assert_eq!(e.get_cell_current(cell, &arrival).unwrap(), held[&m], "{name}");
+            n.insert(name, total(&wire.take()));
+        }
+        // the memo cleared: the same engine, after it answered once
+        let (wire, e) = wired(&w, mesh_settings);
+        e.get_cell_current(&top240, &arrival).unwrap();
+        e.clear_memo();
+        wire.take();
+        assert_eq!(e.get_cell_current(&top240, &arrival).unwrap(), held[&DEEPEST]);
+        n.insert("cleared top(240)", total(&wire.take()));
+        // as of a past time, twice in one engine (a mesh does not memoise it)
+        let past = "2026-01-01T12:00:00.000000Z";
+        let (wire, e) = wired(&w, mesh_settings);
+        assert_eq!(e.get_cell(&top1, Some(past)).unwrap(), held[&1]);
+        n.insert("past top(1)", total(&wire.take()));
+        assert_eq!(e.get_cell(&top240, Some(past)).unwrap(), held[&DEEPEST]);
+        n.insert("past top(240)", total(&wire.take()));
+        assert_eq!(e.get_cell(&top240, Some(past)).unwrap(), held[&DEEPEST]);
+        n.insert("past top(240) again", total(&wire.take()));
+        assert_eq!(grown(&rows, &all_rows(&w)), BTreeMap::new(), "a public request stores nothing: {n:?}");
+        let base = n["restart top(1)"];
+        for k in ["restart top(240)", "cleared top(240)"] {
+            assert!(n[k] <= 2 * base, "{k} <= 2x restart top(1): {n:?}");
+        }
+        for k in ["past top(240)", "past top(240) again"] {
+            assert!(n[k] <= 2 * n["past top(1)"], "{k} <= 2x past top(1): {n:?}");
+        }
+    });
+}
+
+/// A read as of a past time is not "always fresh" for any version held then: as of a time after a write under
+/// the cell, the answer is the one the write makes, though the version held before the write is older than that
+/// time. (Passes on 0.7.0: a guard for any shortcut on past reads, CONTRACT-freshness-walk.md.) The verdict for
+/// a version as of a past time never changes once that time has passed; that is what may be kept, in memory.
+#[test]
+fn a_past_read_after_a_write_answers_with_the_write() {
+    on_thread(900, || {
+        let w = world(DEEPEST);
+        let held = hold(&w, &[DEEPEST]);
+        let r230 = w.cell(RATE, &m_args(230));
+        w.publish(&r230, "9", "2026-01-02T00:00:00.000000Z");
+        w.clock.set(&c(4));
+        let rows = all_rows(&w);
+        let (_, e) = wired(&w, mesh_settings);
+        let a = e.get(&w.cellref(TOP, &m_args(DEEPEST)), Some("2026-01-03T00:00:00.000000Z")).unwrap();
+        let expect = chain_value(DEEPEST) - (230 % 7 + 1) + 9 + 100;
+        assert_ne!(a, held[&DEEPEST]);
+        assert_eq!(receipt_of(&a).value(), &num(&expect.to_string()));
+        // and as of a time before the write: the held answer
+        let b = e.get(&w.cellref(TOP, &m_args(DEEPEST)), Some("2026-01-01T12:00:00.000000Z")).unwrap();
+        assert_eq!(b, held[&DEEPEST]);
+        assert_eq!(grown(&rows, &all_rows(&w)), BTreeMap::new(), "past reads store nothing on a mesh");
+    });
+}

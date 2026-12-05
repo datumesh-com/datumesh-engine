@@ -357,7 +357,7 @@ fn the_first_read_after_a_write_writes_the_changed_cells_and_the_next_reader_pay
 
 /// A correction that leaves every value equal (early cutoff keeps every version): each cell under the top
 /// is checked once, not once for each reader (the user's design, item 5). The first reader may record that
-/// it checked (bounded: no receipt, no computed version, at most one row a cell checked); the second reader,
+/// it checked (bounded: no receipt, no computed version, at most one row a held cell checked); the second reader,
 /// in a fresh engine, pays the held cost. FAILS on 0.7.0 (every reader walks).
 #[test]
 fn an_equal_correction_is_checked_once_not_once_for_each_reader() {
@@ -376,7 +376,9 @@ fn an_equal_correction_is_checked_once_not_once_for_each_reader() {
         assert_eq!(wrote.get("receipts"), None, "nothing signed: {wrote:?}");
         assert_eq!(wrote.get("computed_versions"), None, "no version: {wrote:?}");
         let rows_written: i64 = wrote.values().sum();
-        assert!(rows_written <= 12, "at most one row a cell the write reaches (11 chains and the top): {wrote:?}");
+        // at most one "last checked at" record a held computed cell under top(240) (chain(0..=240) and the top):
+        // the recheck may visit every cell that reads the written function, not only the 12 the write reaches
+        assert!(rows_written <= 242, "at most one row a held cell checked: {wrote:?}");
         eprintln!("first read after an equal correction: {first} statements, wrote {wrote:?}");
         let rows = all_rows(&w);
         let (second, b, sql) = held_read(&w, DEEPEST);

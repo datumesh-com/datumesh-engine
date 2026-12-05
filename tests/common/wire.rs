@@ -23,6 +23,8 @@ pub struct Wire {
     counts: Counts,
     /// The rows the server sent (DataRow messages), since the last `take_rows`.
     rows: Arc<std::sync::atomic::AtomicUsize>,
+    /// The bytes of those rows (the DataRow message bodies), since the last `take_row_bytes`.
+    row_bytes: Arc<std::sync::atomic::AtomicUsize>,
     config: Config,
 }
 
@@ -40,6 +42,8 @@ impl Wire {
         let c = counts.clone();
         let rows: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
         let rw = rows.clone();
+        let row_bytes: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let bw = row_bytes.clone();
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 let Ok(client) = client else { continue };
@@ -47,17 +51,18 @@ impl Wire {
                 let (c2s_from, c2s_to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
                 let counts = c.clone();
                 let rows = rw.clone();
+                let bytes = bw.clone();
                 std::thread::spawn(move || {
                     let _ = pump(c2s_from, &c2s_to, &counts);
                     let _ = c2s_to.shutdown(Shutdown::Write);
                 });
                 std::thread::spawn(move || {
-                    let _ = pump_back(server, &client, &rows);
+                    let _ = pump_back(server, &client, &rows, &bytes);
                     let _ = client.shutdown(Shutdown::Write);
                 });
             }
         });
-        Wire { port: local, counts, rows, config: config.clone() }
+        Wire { port: local, counts, rows, row_bytes, config: config.clone() }
     }
 
     /// A store on the same database whose connections go through the proxy.
@@ -89,6 +94,12 @@ impl Wire {
     /// The rows the server sent since the last `take_rows` (guard patch, review item 7).
     pub fn take_rows(&self) -> usize {
         self.rows.swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The bytes of the rows the server sent (DataRow bodies) since the last `take_row_bytes` (freshness walk,
+    /// rehearsal of 5 Dec: what a held read fetches, whatever the number of statements).
+    pub fn take_row_bytes(&self) -> usize {
+        self.row_bytes.swap(0, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The statements executed since the last `take`, by SQL text (whitespace collapsed).
@@ -162,9 +173,14 @@ fn pump(from: TcpStream, to: &TcpStream, counts: &Counts) -> io::Result<()> {
     }
 }
 
-/// Forwards the server's messages to the client, counting the rows (DataRow, `D`). The first byte
+/// Forwards the server's messages to the client, counting the rows (DataRow, `D`) and their bytes. The first byte
 /// may be the one-byte answer to an SSL or GSS request (`N`); every later message is typed.
-fn pump_back(from: TcpStream, to: &TcpStream, rows: &std::sync::atomic::AtomicUsize) -> io::Result<()> {
+fn pump_back(
+    from: TcpStream,
+    to: &TcpStream,
+    rows: &std::sync::atomic::AtomicUsize,
+    row_bytes: &std::sync::atomic::AtomicUsize,
+) -> io::Result<()> {
     let mut to = to;
     let mut r = BufReader::new(from);
     let mut first = true;
@@ -184,6 +200,7 @@ fn pump_back(from: TcpStream, to: &TcpStream, rows: &std::sync::atomic::AtomicUs
         r.read_exact(&mut body)?;
         if t[0] == b'D' {
             rows.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            row_bytes.fetch_add(body.len(), std::sync::atomic::Ordering::SeqCst);
         }
         to.write_all(&t)?;
         to.write_all(&len)?;

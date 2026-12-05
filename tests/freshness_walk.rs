@@ -555,3 +555,468 @@ fn a_held_read_over_a_slice_costs_the_same_at_any_width_and_an_equal_member_is_c
 fn total_of(sql: &BTreeMap<String, usize>) -> usize {
     total(sql)
 }
+
+// ---- found on the rehearsal of production's copy (5 Dec, after 2dae37a) -----------------------------------
+//
+// Gap 1: the licences of a version's lineage are a list, one entry per receipt read, not the set the contract asks
+// for ("the restricted licences in its lineage, a set bounded by the number of licences", CONTRACT-freshness-walk.md
+// section 2). On the copy, `bank_rate_change` over the open `bank_rate(*)` slice stored 13,126 entries, all
+// OGL-UK-3.0, and every held read fetched them: the warm repeat read went from 0.2-0.6 DB ms (0.6.3) to 2.8-2.95 ms.
+//
+// Gap 2: a computed version made before migration 21 has no check row, and nothing ever makes one, so it is walked
+// at every restart (about 13,270 statements and 2-2.7 s for `bank_rate_change`, each time). The coordinator's ruling
+// (5 Dec): a recheck that finds an existing version still valid, and finds it has no check row, writes one, once
+// (`ON CONFLICT DO NOTHING`), with its summary and licences built as at a computation and its born and checked order
+// numbers the counter at the recheck's start (the writers-in-flight horizon). Not when the walk cannot build a summary
+// (the asof-dependent and scoped cases where `check_for` gives none). A past read stores nothing, as before.
+
+const OGL: &str = "OGL-UK-3.0";
+/// The licence `World::publish` signs under.
+const CC_BY: &str = "CC-BY-4.0";
+const PICK: &str = "calc.example.net/pick";
+
+/// TEMP and TOTAL as in the slice test above: TOTAL(region) is the sum of TEMP(region, *).
+fn slice_world() -> World {
+    let mut w = World::new();
+    w.stored_fn(TEMP, &[("region", S_ARG), ("station", S_ARG)]);
+    w.native_fn(TOTAL, &[TEMP], &[("region", S_ARG)], |c, i, b| {
+        let region = c.args["region"].scalar().unwrap().clone();
+        let members = i.read_slice(TEMP, &pattern(&[("region", bound(region)), ("station", open())]))?;
+        b.charge(members.len() as u64)?;
+        Ok(sum(members.iter().map(|m| &m.input.value)))
+    });
+    w
+}
+
+fn station(w: &World, region: &str, s: u32) -> Cell {
+    w.cell(TEMP, &[("region", text(region)), ("station", text(&format!("s{s:05}")))])
+}
+
+/// `n` members of TEMP(region, *), each of value 1, published at t(10, 0), member `s` under `licence(s)`.
+fn members(w: &World, region: &str, n: u32, licence: impl Fn(u32) -> &'static str) {
+    for s in 0..n {
+        w.publish_licensed(&station(w, region, s), "1", &t(10, 0), licence(s));
+    }
+}
+
+/// The first three members under OGL-UK-3.0, the rest under CC-BY-4.0: two distinct licences at any width.
+fn three_ogl(s: u32) -> &'static str {
+    if s < 3 {
+        OGL
+    } else {
+        CC_BY
+    }
+}
+
+fn total_cell(w: &World, region: &str) -> Cell {
+    w.cell(TOTAL, &[("region", text(region))])
+}
+
+/// The mesh's settings, member-set rows only (as on production).
+fn mesh_slices(b: EngineBuilder) -> EngineBuilder {
+    mesh_settings(b).manifests(datumesh_engine::ManifestPolicy::MemberSetOnly)
+}
+
+/// A lineage's columns: fns, names, name_fns, hosts, licences.
+type LineageCols = (Vec<String>, Vec<String>, Vec<String>, Vec<String>, Vec<String>);
+
+/// A check row of `computed_checks`, as stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckRowOf {
+    receipt_hash: String,
+    fns: Vec<String>,
+    names: Vec<String>,
+    name_fns: Vec<String>,
+    hosts: Vec<String>,
+    licences: Vec<String>,
+    born_seq: i64,
+    born_recorded: String,
+    checked_seq: i64,
+    checked_recorded: String,
+}
+
+impl CheckRowOf {
+    /// The lineage part (what a computation builds), the licences sorted.
+    fn lineage(&self) -> LineageCols {
+        let mut l = self.licences.clone();
+        l.sort();
+        (self.fns.clone(), self.names.clone(), self.name_fns.clone(), self.hosts.clone(), l)
+    }
+}
+
+/// Every check row of `cell`, by version (tx, asof).
+fn check_rows(w: &World, cell: &Cell) -> Vec<CheckRowOf> {
+    w.db()
+        .client()
+        .query(
+            "SELECT receipt_hash, fns, names, name_fns, hosts, input_licences, born_seq, born_recorded, checked_seq, \
+             checked_recorded FROM computed_checks WHERE cell_id = $1 ORDER BY tx, asof",
+            &[&cell.id()],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| CheckRowOf {
+            receipt_hash: r.get(0),
+            fns: r.get(1),
+            names: r.get(2),
+            name_fns: r.get(3),
+            hosts: r.get(4),
+            licences: r.get(5),
+            born_seq: r.get(6),
+            born_recorded: r.get(7),
+            checked_seq: r.get(8),
+            checked_recorded: r.get(9),
+        })
+        .collect()
+}
+
+/// The highest order number of any stored version.
+fn max_seq(w: &World) -> i64 {
+    w.db().client().query_one("SELECT coalesce(max(seq), 0) FROM versions", &[]).unwrap().get(0)
+}
+
+/// Makes the version of `cell` look as one computed before migration 21: its check row deleted.
+fn drop_check(w: &World, cell: &Cell) {
+    let n = w.db().client().execute("DELETE FROM computed_checks WHERE cell_id = $1", &[&cell.id()]).unwrap();
+    assert_eq!(n, 1, "the version had its check row before the test removed it");
+}
+
+// ---- gap 1: the lineage's licences are a set ----------------------------------------------------------------
+
+/// A computed cell over a slice of 200 members, 197 under CC-BY-4.0 and 3 under OGL-UK-3.0, stores the two distinct
+/// licences, not 200 entries; a cell reading 30 single cells under one licence stores that one licence. Read back by
+/// SQL from `computed_checks.input_licences`, whatever the order. FAILS after 2dae37a: `check_for` stores
+/// `licences.to_vec()`, one entry per receipt read (200 and 30).
+#[test]
+fn a_lineage_holds_each_input_licence_once_whatever_the_number_of_inputs() {
+    on_thread(900, || {
+        let mut w = slice_world();
+        members(&w, "wide", 200, three_ogl);
+        w.native_fn(PICK, &[TEMP], &[("n", N)], |c, i, _| {
+            let n = int(c.args["n"].scalar().unwrap()) as u32;
+            let mut values = Vec::new();
+            for s in 100..100 + n {
+                let a = args(&[("region", text("wide")), ("station", text(&format!("s{s:05}")))]);
+                values.push(i.read(TEMP, &a)?);
+            }
+            Ok(sum(&values))
+        });
+        w.clock.set(&c(1));
+        let e = w.engine_with(mesh_slices);
+        let total = total_cell(&w, "wide");
+        let pick = w.cell(PICK, &[("n", num("30"))]);
+        assert_eq!(receipt_of(&e.get_cell_current(&total, &c(1)).unwrap()).value(), &num("200"));
+        assert_eq!(receipt_of(&e.get_cell_current(&pick, &c(1)).unwrap()).value(), &num("30"));
+        for (name, cell, want) in [("total(wide)", &total, vec![CC_BY, OGL]), ("pick(30)", &pick, vec![CC_BY])] {
+            let rows = check_rows(&w, cell);
+            assert_eq!(rows.len(), 1, "{name}: one check row for its one version");
+            let mut distinct = rows[0].licences.clone();
+            distinct.sort();
+            distinct.dedup();
+            assert_eq!(distinct, want, "{name}: the lineage holds the inputs' licences");
+            assert_eq!(
+                rows[0].licences.len(),
+                want.len(),
+                "{name}: each licence once, the distinct set {want:?}, not one entry an input read"
+            );
+        }
+    });
+}
+
+/// What a held read fetches does not grow with the slice's width: total over 200 members against total over 20, the
+/// same two licences in each. Measured, after a restart and on the warm repeat read in the same engine (the
+/// rehearsal's case), as the bytes of the rows PostgreSQL sends back (the wire counter's DataRow bodies) and as the
+/// statements.
+///
+/// Why bytes on the wire: the cost found on the copy was not an extra statement (8 against 6-8) but the size of the
+/// held check's row, so a statement count alone cannot see it. A size read by SQL (`pg_column_size`) would see the
+/// stored, possibly compressed, array (a list of one repeated licence compresses well) and not what the read
+/// transfers and the engine parses; the wire bytes are what every held read pays. The two cells differ only in their
+/// region's text ("narrow" is the longer) and their value (one digit), so a list that grows by one entry a member
+/// (180 entries, about 2.3 kB) is far beyond the 64 bytes allowed. FAILS after 2dae37a.
+#[test]
+fn a_held_read_fetches_a_lineage_that_does_not_grow_with_the_slice_width() {
+    on_thread(900, || {
+        let w = slice_world();
+        members(&w, "narrow", 20, three_ogl);
+        members(&w, "wide", 200, three_ogl);
+        w.clock.set(&c(1));
+        let setup = w.engine_with(mesh_slices);
+        let held: BTreeMap<&str, Answer> = ["narrow", "wide"]
+            .into_iter()
+            .map(|r| (r, setup.get_cell_current(&total_cell(&w, r), &c(1)).unwrap()))
+            .collect();
+        w.clock.set(&c(2));
+        let rows = all_rows(&w);
+        // (statements, bytes) by region, after a restart and warm
+        let mut restart = BTreeMap::new();
+        let mut warm = BTreeMap::new();
+        for r in ["narrow", "wide"] {
+            let (wire, e) = wired(&w, mesh_slices);
+            wire.take_row_bytes();
+            assert_eq!(e.get_cell_current(&total_cell(&w, r), &c(2)).unwrap(), held[r], "{r}: the held answer");
+            restart.insert(r, (total(&wire.take()), wire.take_row_bytes()));
+            assert_eq!(e.get_cell_current(&total_cell(&w, r), &c(2)).unwrap(), held[r], "{r}: again");
+            warm.insert(r, (total(&wire.take()), wire.take_row_bytes()));
+        }
+        assert_eq!(grown(&rows, &all_rows(&w)), BTreeMap::new(), "a held read stores nothing");
+        for (when, m) in [("after a restart", &restart), ("warm", &warm)] {
+            let ((n20, b20), (n200, b200)) = (m["narrow"], m["wide"]);
+            assert!(n200 <= n20, "{when}: statements over 200 members <= over 20: {m:?}");
+            assert!(
+                b200 <= b20 + 64,
+                "{when}: bytes fetched over 200 members ({b200}) within 64 of over 20 ({b20}): {m:?} (restart \
+                 {restart:?}, warm {warm:?})"
+            );
+        }
+    });
+}
+
+/// The licence judgment of a held read is unchanged when its lineage holds each licence once: on an unrooted host
+/// (engine 0.6.1's local acceptance), total over 200 members, 2 under R1, 2 under R2 and the rest open, is computed
+/// under the local derivation licence when both are accepted; a fresh engine (the held read, judged from the stored
+/// licences) answers it again when both are accepted, refuses it naming exactly the missing licence(s) when not, and
+/// answers the same receipt once both are accepted again. A guard: passes after 2dae37a and must still pass with the
+/// set. The licence suite (`licence.rs`, `engine_061_local_acceptance.rs`) judges the same rule, but within one
+/// engine (the memo) over a handful of distinct inputs; this judges it from the stored check across many repeated
+/// licences, which is what the set changes.
+#[test]
+fn the_licence_judgment_of_a_held_read_over_a_wide_slice_is_unchanged() {
+    const R1: &str = "https://rates.example.org/licences/restricted";
+    const R2: &str = "https://rates.example.org/licences/other-restricted";
+    const LOCAL: &str = "local.invalid";
+    on_thread(900, || {
+        let w = slice_world();
+        w.store.put_namespace(LOCAL, &key_doc(LOCAL, &key_for(LOCAL)), "2020-01-01T00:00:00.000000Z").unwrap();
+        members(&w, "wide", 200, |s| match s {
+            0 | 1 => R1,
+            2 | 3 => R2,
+            _ => CC_BY,
+        });
+        let local = |accepted: &[&str]| -> Arc<Engine> {
+            let e = Arc::new(
+                Engine::builder(w.store.clone(), LOCAL)
+                    .signing_key(key_for(LOCAL))
+                    .clock(Arc::new(w.clock.clone()))
+                    .runtime(Arc::new(SharedNative(w.native.clone())))
+                    .accepted_licences(accepted.iter().map(|s| s.to_string()))
+                    .build()
+                    .unwrap(),
+            );
+            w.engines.lock().unwrap().push(Arc::downgrade(&e));
+            e
+        };
+        let refused = |r: Result<Answer, datumesh_engine::EngineError>, want: &[&str]| match r {
+            Err(datumesh_engine::EngineError::NotAccepted { licences, .. }) => {
+                let mut want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+                want.sort();
+                assert_eq!(licences, want, "refused naming exactly the licences not accepted");
+            }
+            other => panic!("not refused as NotAccepted: {other:?}"),
+        };
+        let cell = total_cell(&w, "wide");
+        w.clock.set(&c(1));
+        let first = local(&[R1, R2]).get_cell_current(&cell, &c(1)).unwrap();
+        assert_eq!(receipt_of(&first).licence(), datumesh_engine::LOCAL_DERIVATION_LICENCE);
+        assert_eq!(check_rows(&w, &cell).len(), 1, "the version has its check");
+        w.clock.set(&c(2));
+        assert_eq!(local(&[R1, R2]).get_cell_current(&cell, &c(2)).unwrap(), first, "held, both accepted");
+        refused(local(&[R1]).get_cell_current(&cell, &c(2)), &[R2]);
+        refused(local(&[R2]).get_cell_current(&cell, &c(2)), &[R1]);
+        refused(local(&[]).get_cell_current(&cell, &c(2)), &[R1, R2]);
+        assert_eq!(local(&[R1, R2]).get_cell_current(&cell, &c(2)).unwrap(), first, "accepted again: the same");
+        let versions: i64 = w
+            .db()
+            .client()
+            .query_one("SELECT count(*) FROM computed_versions WHERE cell_id = $1", &[&cell.id()])
+            .unwrap()
+            .get(0);
+        assert_eq!(versions, 1, "nothing signed but the first answer");
+    });
+}
+
+// ---- gap 2: a version without a check row gains one on its first recheck ------------------------------------
+
+/// A version computed before migration 21 (simulated: its check row deleted): a past read stores nothing; the next
+/// current read in a fresh engine walks it, keeps the same receipt, and writes its check row (and nothing else): the
+/// lineage as the computation built it, born = checked = the counter at the recheck's start, as of the recheck. A
+/// second fresh engine, with no write in between, pays the held read's statements (those of a same-shape cell that
+/// always had its row), not the walk's (200 members). FAILS after 2dae37a: no row is written, and every fresh engine
+/// walks.
+#[test]
+fn a_version_without_a_check_row_gains_one_on_its_first_recheck_and_is_then_held() {
+    on_thread(900, || {
+        let w = slice_world();
+        members(&w, "wide", 200, three_ogl);
+        members(&w, "base", 200, three_ogl);
+        let (wide, base) = (total_cell(&w, "wide"), total_cell(&w, "base"));
+        w.clock.set(&c(1));
+        let setup = w.engine_with(mesh_slices);
+        let held = setup.get_cell_current(&wide, &c(1)).unwrap();
+        setup.get_cell_current(&base, &c(1)).unwrap();
+        let computed = check_rows(&w, &wide);
+        assert_eq!(computed.len(), 1);
+        drop_check(&w, &wide);
+        w.clock.set(&c(2));
+        // the held cost: a fresh engine's read of a cell of the same shape that has its row
+        let (wire, e) = wired(&w, mesh_slices);
+        e.get_cell_current(&base, &c(2)).unwrap();
+        let held_cost = total(&wire.take());
+        // a past read stores nothing
+        let rows = all_rows(&w);
+        let (_, e) = wired(&w, mesh_slices);
+        assert_eq!(e.get_cell(&wide, Some("2026-01-01T12:00:00.000000Z")).unwrap(), held);
+        assert_eq!(grown(&rows, &all_rows(&w)), BTreeMap::new(), "a past read stores nothing");
+        assert_eq!(check_rows(&w, &wide), Vec::new());
+        // the first current read: the walk, then one row
+        let horizon = max_seq(&w);
+        let (wire, e) = wired(&w, mesh_slices);
+        assert_eq!(e.get_cell_current(&wide, &c(2)).unwrap(), held, "the same receipt");
+        let walk = total(&wire.take());
+        assert_eq!(version_hash(&w, &wide), receipt_of(&held).hash());
+        let wrote = grown(&rows, &all_rows(&w));
+        assert_eq!(
+            wrote,
+            BTreeMap::from([("computed_checks".to_string(), 1)]),
+            "the recheck writes the version's check row and nothing else (walk: {walk} statements)"
+        );
+        let row = check_rows(&w, &wide);
+        assert_eq!(row.len(), 1);
+        let row = &row[0];
+        assert_eq!(row.receipt_hash, receipt_of(&held).hash(), "the row is the held version's");
+        assert_eq!(row.lineage(), computed[0].lineage(), "the lineage as the computation built it");
+        assert!(row.born_seq >= horizon, "born at the counter at the recheck's start: {row:?}, max seq {horizon}");
+        assert_eq!((row.checked_seq, row.checked_recorded.as_str()), (row.born_seq, row.born_recorded.as_str()));
+        assert_eq!(row.born_recorded, c(2), "as of the recheck");
+        // the next fresh engine: the held cost
+        let rows = all_rows(&w);
+        let (wire, e) = wired(&w, mesh_slices);
+        assert_eq!(e.get_cell_current(&wide, &c(2)).unwrap(), held);
+        let sql = wire.take();
+        let next = total(&sql);
+        assert_eq!(writes(&sql), 0, "{sql:#?}");
+        assert_eq!(grown(&rows, &all_rows(&w)), BTreeMap::new());
+        assert!(next <= held_cost, "the next fresh engine: {next} statements; held {held_cost}; the walk {walk}");
+        // and once only: a third leaves the row as it is
+        let (_, e) = wired(&w, mesh_slices);
+        assert_eq!(e.get_cell_current(&wide, &c(2)).unwrap(), held);
+        assert_eq!(check_rows(&w, &wide), vec![row.clone()]);
+    });
+}
+
+/// The daily Bank Rate case on a version without a check row: a new member leaves the value equal, so the recheck
+/// re-evaluates and early cutoff keeps the version (the path that calls `record_checked`, as a validation does). That
+/// is a version found still valid: it gains its row, once, and nothing is signed; the next fresh engine pays the held
+/// cost. (The coordinator's ruling names "a recheck that finds an existing version still valid"; the version kept by
+/// early cutoff is the one production's `bank_rate_change` cells take every day.) FAILS after 2dae37a.
+#[test]
+fn an_equal_new_member_gives_a_version_without_a_row_its_row_once() {
+    on_thread(900, || {
+        let w = slice_world();
+        members(&w, "wide", 200, three_ogl);
+        members(&w, "base", 200, three_ogl);
+        let (wide, base) = (total_cell(&w, "wide"), total_cell(&w, "base"));
+        w.clock.set(&c(1));
+        let setup = w.engine_with(mesh_slices);
+        let held = setup.get_cell_current(&wide, &c(1)).unwrap();
+        setup.get_cell_current(&base, &c(1)).unwrap();
+        drop_check(&w, &wide);
+        w.clock.set(&c(2));
+        let (wire, e) = wired(&w, mesh_slices);
+        e.get_cell_current(&base, &c(2)).unwrap();
+        let held_cost = total(&wire.take());
+        // a new member of value 0: the slice changes, the total does not
+        w.publish(&station(&w, "wide", 99_999), "0", &t(20, 0));
+        w.clock.set(&c(3));
+        let rows = all_rows(&w);
+        let horizon = max_seq(&w);
+        let (wire, e) = wired(&w, mesh_slices);
+        assert_eq!(e.get_cell_current(&wide, &c(3)).unwrap(), held, "early cutoff: the held receipt");
+        let first = total(&wire.take());
+        let wrote = grown(&rows, &all_rows(&w));
+        assert_eq!(wrote.get("receipts"), None, "nothing signed: {wrote:?}");
+        assert_eq!(wrote.get("computed_versions"), None, "no version: {wrote:?}");
+        assert_eq!(
+            wrote.get("computed_checks"),
+            Some(&1),
+            "the kept version's check row: {wrote:?} (the recheck: {first} statements; held {held_cost})"
+        );
+        let row = check_rows(&w, &wide);
+        assert_eq!(row.len(), 1);
+        assert_eq!(row[0].receipt_hash, receipt_of(&held).hash());
+        assert!(row[0].born_seq >= horizon && row[0].checked_seq == row[0].born_seq, "{row:?}, max seq {horizon}");
+        let rows = all_rows(&w);
+        let (wire, e) = wired(&w, mesh_slices);
+        assert_eq!(e.get_cell_current(&wide, &c(3)).unwrap(), held);
+        let sql = wire.take();
+        let next = total(&sql);
+        assert_eq!(writes(&sql), 0, "{sql:#?}");
+        assert_eq!(grown(&rows, &all_rows(&w)), BTreeMap::new());
+        assert!(next <= held_cost, "the next fresh engine: {next} statements; held {held_cost}; first {first}");
+    });
+}
+
+/// A version without a check row that the recheck finds invalid (a new member changes the total) gets no row: the
+/// new version gets its row from the compute path, so there is exactly one row a version that has one, and the old
+/// version has none. A guard: passes after 2dae37a and must still pass.
+#[test]
+fn a_version_without_a_row_found_invalid_gets_no_row_and_its_new_version_one() {
+    on_thread(900, || {
+        let w = slice_world();
+        members(&w, "wide", 200, three_ogl);
+        let wide = total_cell(&w, "wide");
+        w.clock.set(&c(1));
+        let held = w.engine_with(mesh_slices).get_cell_current(&wide, &c(1)).unwrap();
+        drop_check(&w, &wide);
+        w.publish(&station(&w, "wide", 99_999), "5", &t(20, 0));
+        w.clock.set(&c(3));
+        let (_, e) = wired(&w, mesh_slices);
+        let a = e.get_cell_current(&wide, &c(3)).unwrap();
+        assert_eq!(receipt_of(&a).value(), &num("205"));
+        let versions: i64 = w
+            .db()
+            .client()
+            .query_one("SELECT count(*) FROM computed_versions WHERE cell_id = $1", &[&wide.id()])
+            .unwrap()
+            .get(0);
+        assert_eq!(versions, 2);
+        let rows = check_rows(&w, &wide);
+        let hashes: Vec<&str> = rows.iter().map(|r| r.receipt_hash.as_str()).collect();
+        assert_eq!(
+            hashes,
+            vec![receipt_of(&a).hash()],
+            "one row, the new version's (old {})",
+            receipt_of(&held).hash()
+        );
+    });
+}
+
+/// No row where the walk cannot build a summary: an asof-dependent cell, and a reader of one, have no check row after
+/// a computation, and a later recheck in a fresh engine (the input evaluated again, the reader kept by value) writes
+/// none for either. A guard: passes after 2dae37a and must still pass.
+#[test]
+fn a_recheck_writes_no_row_where_no_summary_can_be_built() {
+    const S: &str = "rates.example.org/s";
+    const AGE: &str = "calc.example.net/age";
+    const PLUS: &str = "calc.example.net/plus";
+    on_thread(900, || {
+        let mut w = World::new();
+        w.stored_fn(S, &[]);
+        let h = w.native_fn(AGE, &[S], &[], |_, i, _| i.read(S, &args(&[])));
+        w.native.write().unwrap().set_asof_dependent(h);
+        w.native_fn(PLUS, &[AGE], &[], |_, i, _| Ok(add(&i.read(AGE, &args(&[]))?, &num("1"))));
+        w.publish(&w.cell(S, &[]), "5", &t(10, 0));
+        let (age, plus) = (w.cell(AGE, &[]), w.cell(PLUS, &[]));
+        w.clock.set(&c(1));
+        let a = w.engine_with(mesh_settings).get_cell_current(&plus, &c(1)).unwrap();
+        assert_eq!(receipt_of(&a).value(), &num("6"));
+        let before = (check_rows(&w, &age), check_rows(&w, &plus));
+        assert_eq!(before.0, Vec::new(), "an asof-dependent version has no check row");
+        for day in [2, 3] {
+            w.clock.set(&c(day));
+            let (_, e) = wired(&w, mesh_settings);
+            assert_eq!(receipt_of(&e.get_cell_current(&plus, &c(day)).unwrap()).hash(), receipt_of(&a).hash());
+        }
+        assert_eq!((check_rows(&w, &age), check_rows(&w, &plus)), before, "no row written by a recheck");
+    });
+}

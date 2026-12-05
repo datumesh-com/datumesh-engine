@@ -70,6 +70,36 @@ pub(crate) struct Ans {
     /// Whether the memo may keep it: not when its value rests on a fault a runtime caught
     /// (which no receipt lists), or on such an answer.
     pub(crate) memo: bool,
+    /// What the answer rests on, for its computed version's lineage check (see [`Lin`]); none when
+    /// that is not known.
+    pub(crate) lin: Option<Lin>,
+}
+
+/// The lineage of an answer (CONTRACT-freshness-walk section 2): the stored functions it read and the
+/// publishing hosts of the stored cells read, transitively. It is bounded by the code, not by the data:
+/// a computed function is left out (its change reaches the answer through its inputs), a stored one is
+/// one entry however many of its cells were read. Names and licences are kept elsewhere ([`Ans::names`],
+/// the direct inputs' licences of the version).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Lin {
+    pub(crate) fns: BTreeSet<String>,
+    pub(crate) hosts: BTreeSet<String>,
+}
+
+/// The publishing host of a namespace or function name: the part before its first `/`.
+fn host_of(ns: &str) -> String {
+    ns.split('/').next().unwrap_or(ns).to_string()
+}
+
+/// Adds `add` to the lineage `lin` (none stays none: a lineage that is not known stays unknown).
+fn join_lin(lin: &mut Option<Lin>, add: Option<&Lin>) {
+    match (lin.as_mut(), add) {
+        (Some(acc), Some(b)) => {
+            acc.fns.extend(b.fns.iter().cloned());
+            acc.hosts.extend(b.hosts.iter().cloned());
+        }
+        _ => *lin = None,
+    }
 }
 
 /// An input an answer rests on.
@@ -270,6 +300,8 @@ struct Fresh {
     bytes: Arc<Vec<u8>>,
     /// Kept as a computed version (validated by later requests).
     computed: bool,
+    /// Its lineage check, as written with it: the lineage, the born order number and as-of instant.
+    check: Option<(datumesh_store::Lineage, i64, String)>,
 }
 
 enum State {
@@ -298,6 +330,10 @@ struct Frame {
     pending: Vec<Pend>,
     /// The fuel of the frame's last suspended attempt: its next one charges at least as much.
     floor: u64,
+    /// The order number horizon (store 0.7.4) taken before the frame first read anything it could
+    /// validate or compute from: a check at or below it has seen every version that is in the store
+    /// now. None when the store has no horizon (or the request stores nothing).
+    seq0: Option<i64>,
 }
 
 /// One request: its asof, its clock reading, and what it has answered so far.
@@ -366,6 +402,8 @@ struct Facts {
     inputs: Vec<Use>,
     memo: bool,
     entries: BTreeSet<String>,
+    /// The lineage of the answer (see [`Lin`]); none when it is not known.
+    lin: Option<Lin>,
 }
 
 /// How an evaluated answer is kept.
@@ -478,6 +516,7 @@ impl<'e> Req<'e> {
             cell: cell.clone(),
             inputs: Vec::new(),
             memo: false,
+            lin: None,
         })
     }
 
@@ -638,6 +677,7 @@ impl<'e> Req<'e> {
             cell: cell.clone(),
             inputs: Vec::new(),
             memo: true,
+            lin: Some(Lin { fns: BTreeSet::from([cell.fn_hash.clone()]), hosts: BTreeSet::from([host_of(&cell.ns)]) }),
         });
         self.learned.push(Entry::Value(a.clone()));
         Ok(Done::Value(a))
@@ -697,6 +737,7 @@ impl<'e> Req<'e> {
             unsigned,
             pending: Vec::new(),
             floor: 0,
+            seq0: None,
         }];
         let mut on_stack: HashSet<String> = HashSet::from([key(&root.asof, &root.id)]);
         loop {
@@ -728,6 +769,7 @@ impl<'e> Req<'e> {
                     unsigned: false,
                     pending: Vec::new(),
                     floor: 0,
+                    seq0: None,
                 });
                 continue;
             }
@@ -958,6 +1000,7 @@ impl<'e> Req<'e> {
             cell: f.cell.clone(),
             inputs: facts.inputs,
             memo: facts.memo,
+            lin: facts.lin,
         })
     }
 
@@ -980,12 +1023,139 @@ impl<'e> Req<'e> {
                 if self.asof_dependent(f) && cand.receipt.asof() != f.asof {
                     State::Eval { cand: None }
                 } else {
+                    if let Some(a) = self.held_ans(f, &v, &cand)? {
+                        return Ok(Step::Done(Done::Value(a)));
+                    }
+                    if self.scope.is_none() && self.current && f.seq0.is_none() {
+                        f.seq0 = self.horizon()?;
+                    }
                     State::Validate { cand, idx: 0, read: Vec::new(), names: Names::new() }
                 }
             }
             None => State::Eval { cand: None },
         };
         Ok(Step::Again)
+    }
+
+    /// The order number horizon of the store (see [`Frame::seq0`]); none when the store has no
+    /// horizon (a store before 0.7.4).
+    fn horizon(&self) -> Result<Option<i64>, EngineError> {
+        match self.eng.store.seq_horizon() {
+            Ok(h) => Ok(Some(h)),
+            Err(datumesh_store::Error::Unsupported(_)) => Ok(None),
+            Err(e) => Err(StoreError::new("seq_horizon", e).into()),
+        }
+    }
+
+    /// The held answer of the stored computed version `v` (its receipt `cand`), when its lineage check
+    /// (migration 21) finds it fresh with no walk. CONTRACT-freshness-walk section 2: the version is fresh
+    /// when no function, name binding or host of its lineage has moved since the check's point, and its
+    /// direct inputs' licences still entitle it. A current read (as of the moment) uses the last check;
+    /// a read as of an instant before that check, or one of the past, uses the version's born values.
+    /// The check and the high-water are read as of the asof: a write recorded later than the check, or
+    /// later in order, is not in the check, so the walk decides. Nothing is stored. `None`: walk it.
+    fn held_ans(&mut self, f: &Frame, v: &datumesh_store::Version, cand: &Parsed) -> Result<Option<Arc<Ans>>, EngineError> {
+        if self.scope.is_some() || self.asof_dependent(f) {
+            return Ok(None);
+        }
+        let row = match self.eng.store.held_check(&f.id, &v.tx, &v.asof) {
+            Ok(Some(row)) => row,
+            Ok(None) | Err(datumesh_store::Error::Unsupported(_)) => return Ok(None),
+            Err(e) => return Err(StoreError::new("held_check", e).into()),
+        };
+        let moved = f.asof.as_str() >= row.checked_recorded.as_str();
+        let (seq, rec) = if moved {
+            (row.checked_seq, row.checked_recorded.as_str())
+        } else {
+            (row.born_seq, row.born_recorded.as_str())
+        };
+        // The current high-water is read from the function table; an instant reads the versions it saw.
+        let at = if moved && self.current { None } else { Some(f.asof.as_str()) };
+        let hw = match self.eng.store.high_water(&row.lineage, at) {
+            Ok(hw) => hw,
+            Err(datumesh_store::Error::Unsupported(_)) => return Ok(None),
+            Err(e) => return Err(StoreError::new("high_water", e).into()),
+        };
+        let fresh = hw.fn_seq <= seq
+            && (at.is_none() || hw.fn_recorded.as_str() <= rec)
+            && hw.name_tx.as_str() <= rec
+            && hw.host_at.as_str() <= rec;
+        if !fresh {
+            return Ok(None);
+        }
+        let r = &cand.receipt;
+        if !self.entitled_with(f, &row.lineage.input_licences, r)? {
+            return Ok(None);
+        }
+        let names: Names = row
+            .lineage
+            .names
+            .iter()
+            .zip(&row.lineage.name_fns)
+            .map(|(n, h)| ((n.clone(), None), h.clone()))
+            .collect();
+        let lin = Lin {
+            fns: row.lineage.fns.iter().cloned().collect(),
+            hosts: row.lineage.hosts.iter().cloned().collect(),
+        };
+        // Not memoised: its inputs are not listed (the memo's dependents index takes them from them), so an
+        // answer resting on it is not memoised either.
+        Ok(Some(Arc::new(Ans {
+            id: f.id.clone(),
+            hash: r.hash().to_string(),
+            bytes: cand.bytes.clone(),
+            value: r.value().clone(),
+            tx: r.tx().to_string(),
+            asof: r.asof().to_string(),
+            licence: r.licence().to_string(),
+            lo: r.asof().to_string(),
+            hi: None,
+            names: Arc::new(names),
+            cell: f.cell.clone(),
+            inputs: Vec::new(),
+            memo: false,
+            lin: Some(lin),
+        })))
+    }
+
+    /// Records that the stored version `r` of frame `f`'s cell was found fresh at the frame's horizon
+    /// (a recheck that found it equal moves its check: one row, nothing signed). Only a current read
+    /// records; a store without checks records nothing.
+    fn record_checked(&self, f: &Frame, r: &datumesh_core::Receipt) -> Result<(), EngineError> {
+        let Some(seq) = f.seq0 else { return Ok(()) };
+        if !self.current || self.scope.is_some() {
+            return Ok(());
+        }
+        match self.eng.store.record_checked(&f.id, r.tx(), r.asof(), seq, &f.asof) {
+            Ok(()) | Err(datumesh_store::Error::Unsupported(_)) => Ok(()),
+            Err(e) => Err(StoreError::new("record_checked", e).into()),
+        }
+    }
+
+    /// The lineage check written with a new computed version of frame `f` (none for a dependent
+    /// function, a scenario, a lineage not known, or a frame with no horizon).
+    fn check_for(
+        f: &Frame,
+        lin: Option<&Lin>,
+        names: &Names,
+        licences: &[String],
+        dependent: bool,
+        scoped: bool,
+    ) -> Option<(datumesh_store::Lineage, i64, String)> {
+        if dependent || scoped {
+            return None;
+        }
+        let lin = lin?;
+        let born = f.seq0?;
+        let named: Vec<(&String, &String)> = names.iter().filter(|((_, a), _)| a.is_none()).map(|((n, _), h)| (n, h)).collect();
+        let lineage = datumesh_store::Lineage {
+            fns: lin.fns.iter().cloned().collect(),
+            names: named.iter().map(|(n, _)| (*n).clone()).collect(),
+            name_fns: named.iter().map(|(_, h)| (*h).clone()).collect(),
+            hosts: lin.hosts.iter().cloned().collect(),
+            input_licences: licences.to_vec(),
+        };
+        Some((lineage, born, f.asof.clone()))
     }
 
     /// Validates the candidate version: valid as of the asof when each input, its name
@@ -1035,6 +1205,7 @@ impl<'e> Req<'e> {
         }
         let facts = self.facts(&read, names);
         let r = &cand.receipt;
+        self.record_checked(f, r)?;
         Ok(Step::Done(Done::Value(self.kept(
             f,
             facts,
@@ -1440,6 +1611,7 @@ impl<'e> Req<'e> {
         let mut inputs = Vec::new();
         let mut memo = true;
         let mut entries = BTreeSet::new();
+        let mut lin: Option<Lin> = Some(Lin::default());
         for rd in read {
             entries.insert(rd.entry().to_string());
             match rd {
@@ -1448,6 +1620,7 @@ impl<'e> Req<'e> {
                         tx = Some(ans.tx.clone());
                     }
                     memo &= ans.memo;
+                    join_lin(&mut lin, ans.lin.as_ref());
                     match at {
                         None => {
                             raise(&mut latest, &ans.lo);
@@ -1488,6 +1661,16 @@ impl<'e> Req<'e> {
                     for a in &s.member_ans {
                         add(&mut names, &a.names);
                     }
+                    if s.computed {
+                        for a in &s.member_ans {
+                            join_lin(&mut lin, a.lin.as_ref());
+                        }
+                    } else {
+                        join_lin(
+                            &mut lin,
+                            Some(&Lin { fns: BTreeSet::from([s.fn_hash.clone()]), hosts: BTreeSet::from([host_of(&s.fn_name)]) }),
+                        );
+                    }
                     inputs.push(Use::Slice(s.clone()));
                 }
             }
@@ -1501,7 +1684,11 @@ impl<'e> Req<'e> {
                 m.insert(k, v);
             }
         }
-        Facts { tx, latest, lo, hi, names, inputs, memo, entries }
+        // A name read as of its own transaction time is not in a lineage (its resolution is not checked by it).
+        if names.keys().any(|(_, a)| a.is_some()) {
+            lin = None;
+        }
+        Facts { tx, latest, lo, hi, names, inputs, memo, entries, lin }
     }
 
     /// Runs a frame's runtime once.
@@ -1509,6 +1696,9 @@ impl<'e> Req<'e> {
         let Some(rt) = self.eng.runtimes.get(&f.desc.lang).cloned() else {
             return Err(EngineError::NoRuntime { lang: f.desc.lang.clone(), fn_hash: f.cell.fn_hash.clone() });
         };
+        if f.seq0.is_none() && self.scope.is_none() {
+            f.seq0 = self.horizon()?;
+        }
         let declared = self.eng.asof_dependent(&f.cell.fn_hash, &f.desc);
         let mut budget = self.budget.share();
         let floor = std::mem::take(&mut f.floor);
@@ -1740,6 +1930,10 @@ impl<'e> Req<'e> {
             }
         }
         if let Some(p) = existing {
+            // The stored version stands for this answer: its check is moved as a recheck's is.
+            if cand.as_ref().is_some_and(|c| c.receipt.hash() == p.receipt.hash()) {
+                self.record_checked(f, &p.receipt)?;
+            }
             let r = &p.receipt;
             return Ok(Arc::new(Ans {
                 id: f.id.clone(),
@@ -1755,6 +1949,7 @@ impl<'e> Req<'e> {
                 cell: f.cell.clone(),
                 inputs: facts.inputs,
                 memo,
+                lin: facts.lin,
             }));
         }
         // Licence inheritance (SPEC 8.5): the licence of the receipt to be issued now, or a
@@ -1780,6 +1975,7 @@ impl<'e> Req<'e> {
                 cell: f.cell.clone(),
                 inputs: facts.inputs,
                 memo: false,
+                lin: facts.lin,
             }));
         }
         let summary = match &self.eng.summary {
@@ -1807,12 +2003,14 @@ impl<'e> Req<'e> {
                 self.slice_reads.insert(s.entry.clone(), s.clone());
             }
         }
+        let check = Self::check_for(f, facts.lin.as_ref(), &facts.names, &licences, how.dependent, false);
         self.fresh.push(Fresh {
             cell_id: f.id.clone(),
             tx: tx.clone(),
             hash: hash.clone(),
             bytes: bytes.clone(),
             computed: how.computed,
+            check,
         });
         Ok(Arc::new(Ans {
             id: f.id.clone(),
@@ -1828,6 +2026,7 @@ impl<'e> Req<'e> {
             cell: f.cell.clone(),
             inputs: facts.inputs,
             memo,
+            lin: facts.lin,
         }))
     }
 
@@ -2080,7 +2279,16 @@ impl<'e> Req<'e> {
             self.eng.store.put_receipt(&f.bytes).map_err(|e| StoreError::new("put_receipt", e))?;
         }
         for f in self.fresh.iter().filter(|f| f.computed) {
-            match self.eng.store.put_computed(&f.cell_id, &f.tx, &f.hash) {
+            let written = match &f.check {
+                Some((lineage, born, born_asof)) => {
+                    match self.eng.store.put_computed_checked(&f.cell_id, &f.tx, &f.hash, lineage, (*born, born_asof)) {
+                        Err(datumesh_store::Error::Unsupported(_)) => self.eng.store.put_computed(&f.cell_id, &f.tx, &f.hash),
+                        r => r,
+                    }
+                }
+                None => self.eng.store.put_computed(&f.cell_id, &f.tx, &f.hash),
+            };
+            match written {
                 Ok(()) => {}
                 // Another receipt holds this (cell, tx, asof): the answer stands, as a receipt in
                 // the store that is not a computed version.

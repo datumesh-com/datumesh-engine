@@ -2,6 +2,19 @@
 
 All notable changes to `datumesh-engine`.
 
+## 0.7.1
+
+The freshness walk (CONTRACT-freshness-walk; ruling 17 of 5 Dec). Requires datumesh-store 0.7.4 (migrations 21 / 17
+before reads). No change of API.
+
+- **A held computed version is checked from its lineage, not walked.** A computation stores its lineage check beside
+  the version (`put_computed_checked`). A later read compares the check with the lineage's high-water: two
+  statements, whatever the width of the inputs, where the walk read every input.
+- **A recheck backfills a missing check.** A stored computed version that has no check (made before migration 21)
+  and that a current read finds fresh gets its check written once (`put_check_if_absent`), so later reads take the
+  two-statement path. Past reads, scenarios and dependent or scoped computations write nothing.
+- **Licences are a set.** A lineage holds each input licence once, sorted, whatever the number of inputs.
+
 ## 0.7.0
 
 Requires datumesh-store 0.7.0 (the listing release, CONTRACT-http-listing.md). No change of behaviour or API in the

@@ -1020,3 +1020,71 @@ fn a_recheck_writes_no_row_where_no_summary_can_be_built() {
         assert_eq!((check_rows(&w, &age), check_rows(&w, &plus)), before, "no row written by a recheck");
     });
 }
+
+// ---- F4 (RULINGS-2026-11-30, 6 Dec): the write-once row is written once -------------------------------------
+
+/// The user's F4: a read that writes, once per version. One version made before migration 21 (simulated: its check
+/// row deleted), read 1,000 times, each read in a fresh engine (a restart before every read, the worst case for
+/// the write: nothing in memory can remember that the row was written) over one wire counter, with no write in
+/// between: exactly one `INSERT INTO computed_checks` across the 1,000 reads, made by the first; reads 2 to 1,000
+/// execute no INSERT, UPDATE or DELETE at all; the database gains exactly that one row; every answer is the held
+/// receipt. Then a later read (a past one and a current one, each in a fresh engine) writes nothing either.
+#[test]
+fn a_thousand_reads_of_an_old_version_write_its_check_row_once() {
+    const READS: usize = 1_000;
+    on_thread(1800, || {
+        let w = slice_world();
+        members(&w, "wide", 200, three_ogl);
+        let wide = total_cell(&w, "wide");
+        w.clock.set(&c(1));
+        let held = w.engine_with(mesh_slices).get_cell_current(&wide, &c(1)).unwrap();
+        drop_check(&w, &wide);
+        w.clock.set(&c(2));
+        let rows = all_rows(&w);
+        let wire = Wire::start(&w.db().config);
+        let store: Arc<dyn datumesh_store::Store + Send + Sync> = Arc::new(wire.store());
+        let mut inserts = Vec::with_capacity(READS);
+        let mut other_writes = 0;
+        for i in 0..READS {
+            let e = mesh_slices(
+                Engine::builder(store.clone(), MESH)
+                    .signing_key(key_for(MESH))
+                    .clock(Arc::new(w.clock.clone()))
+                    .runtime(Arc::new(SharedNative(w.native.clone()))),
+            )
+            .build()
+            .unwrap();
+            wire.take();
+            assert_eq!(e.get_cell_current(&wide, &c(2)).unwrap(), held, "read {}: the held receipt", i + 1);
+            let sql = wire.take();
+            let n = matching(&sql, "INSERT INTO computed_checks");
+            inserts.push(n);
+            if i > 0 {
+                other_writes += writes(&sql);
+            }
+        }
+        let total_inserts: usize = inserts.iter().sum();
+        let at: Vec<usize> = inserts.iter().enumerate().filter(|(_, &n)| n > 0).map(|(i, _)| i + 1).collect();
+        assert_eq!(total_inserts, 1, "one INSERT into computed_checks across {READS} reads, at reads {at:?}");
+        assert_eq!(inserts[0], 1, "made by the first read (INSERTs at reads {at:?})");
+        assert_eq!(other_writes, 0, "reads 2 to {READS} write nothing at all");
+        assert_eq!(
+            grown(&rows, &all_rows(&w)),
+            BTreeMap::from([("computed_checks".to_string(), 1)]),
+            "the {READS} reads add one check row and nothing else"
+        );
+        let row = check_rows(&w, &wide);
+        assert_eq!(row.len(), 1);
+        assert_eq!(row[0].receipt_hash, receipt_of(&held).hash(), "the row is the held version's");
+        // later reads, current and past, in fresh engines: nothing written
+        let rows = all_rows(&w);
+        let (wire, e) = wired(&w, mesh_slices);
+        assert_eq!(e.get_cell(&wide, Some("2026-01-01T12:00:00.000000Z")).unwrap(), held);
+        assert_eq!(writes(&wire.take()), 0, "a later past read writes nothing");
+        let (wire, e) = wired(&w, mesh_slices);
+        assert_eq!(e.get_cell_current(&wide, &c(2)).unwrap(), held);
+        assert_eq!(writes(&wire.take()), 0, "a later current read writes nothing");
+        assert_eq!(grown(&rows, &all_rows(&w)), BTreeMap::new(), "later reads store nothing");
+        assert_eq!(check_rows(&w, &wide), row, "the row as the first read wrote it");
+    });
+}

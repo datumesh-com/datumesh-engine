@@ -22,12 +22,13 @@ pub(crate) enum Spec {
     Versions { to: String },
 }
 
-/// Two lexical values of `ty` in the type's order (SPEC 15.13): numbers numerically, dates
-/// and instants chronologically (their canonical text order), strings by code point (UTF-8
-/// byte order), `false` before `true`.
+/// Two lexical values of `ty` in the type's order (SPEC 15.13): numbers and integers
+/// numerically, dates and instants chronologically (their canonical text order), years and
+/// months by their text (fixed width), strings by code point (UTF-8 byte order), `false`
+/// before `true`.
 pub(crate) fn cmp_lexical(ty: Type, a: &str, b: &str) -> Ordering {
     match ty {
-        Type::Number => cmp_numbers(a, b),
+        Type::Number | Type::Integer => cmp_numbers(a, b),
         Type::Boolean => (a == "true").cmp(&(b == "true")),
         _ => a.cmp(b),
     }
@@ -264,14 +265,17 @@ fn min_lex<'a>(ty: Type, a: &'a str, b: &'a str) -> &'a str {
     }
 }
 
-/// Every day (a `date`) or integer (a `number`) in `[lo, hi]`, ends rounded inward.
+/// Every day (a `date`), integer (an `integer` or a `number`), year (a `year`) or month (a
+/// `month`) in `[lo, hi]`, ends rounded inward (a number's; years and months are whole).
 fn enumerate(ty: Type, lo: &str, hi: &str, path: &str) -> Result<Vec<Scalar>, Error> {
     let unbounded =
         || invalid(ErrorCode::Slice, path.to_string(), "a range that cannot be enumerated (E_FORMULA_UNBOUNDED)");
     let too_many = || invalid(ErrorCode::CanonLimit, path.to_string(), "a slice of more than 1,048,576 cells");
     let (a, b) = match ty {
-        Type::Number => (ceil(lo).ok_or_else(unbounded)?, floor(hi).ok_or_else(unbounded)?),
+        Type::Number | Type::Integer => (ceil(lo).ok_or_else(unbounded)?, floor(hi).ok_or_else(unbounded)?),
         Type::Date => (day_number(lo).ok_or_else(unbounded)?, day_number(hi).ok_or_else(unbounded)?),
+        Type::Year => (year_number(lo).ok_or_else(unbounded)?, year_number(hi).ok_or_else(unbounded)?),
+        Type::Month => (month_number(lo).ok_or_else(unbounded)?, month_number(hi).ok_or_else(unbounded)?),
         _ => return Err(unbounded()),
     };
     if a > b {
@@ -282,10 +286,28 @@ fn enumerate(ty: Type, lo: &str, hi: &str, path: &str) -> Result<Vec<Scalar>, Er
     }
     (a..=b)
         .map(|n| match ty {
-            Type::Number => Scalar::from_lexical(Type::Number, &n.to_string()),
+            Type::Number | Type::Integer => Scalar::from_lexical(ty, &n.to_string()),
+            Type::Year => Scalar::from_lexical(Type::Year, &format!("{n:04}")),
+            Type::Month => {
+                Scalar::from_lexical(Type::Month, &format!("{:04}-{:02}", n.div_euclid(12), n.rem_euclid(12) + 1))
+            }
             _ => Scalar::from_lexical(Type::Date, &date_of(n)),
         })
         .collect()
+}
+
+/// A `YYYY` year as its number (its year index: the number of years since year 0).
+fn year_number(s: &str) -> Option<i128> {
+    if s.len() != 4 {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// A `YYYY-MM` month as its index: twelve times the year, plus the month less one.
+fn month_number(s: &str) -> Option<i128> {
+    let (y, m) = s.split_once('-')?;
+    Some(year_number(y)? * 12 + m.parse::<i128>().ok()? - 1)
 }
 
 /// The integer part of a canonical decimal, and whether it had a fraction.

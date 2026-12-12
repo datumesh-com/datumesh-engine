@@ -2,7 +2,9 @@
 
 All notable changes to `datumesh-engine`.
 
-## 0.8.0
+## 0.8.0 (2026-12-12)
+
+Built on datumesh-core 0.4.0 and datumesh-store 0.8.0 from crates.io.
 
 Minor: the units, integer, year and month types (CONTRACT-units-year-integer 6.3). Requires datumesh-core 0.4.0, datumesh-store 0.8.0 (migrations 21 / 17 for the freshness walk, 22 / 18 for the units types) and datumesh-formula 0.8.0 (its engine tests). A later type of core is additive, as core's `Type` and `Scalar` are `#[non_exhaustive]` from 0.4.0.
 

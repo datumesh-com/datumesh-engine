@@ -6,9 +6,9 @@ The [Datumesh](https://datumesh.com) engine: the value of a cell as of a time. `
 
 ```toml
 [dependencies]
-datumesh-engine = "0.4.2"
-datumesh-store = "0.4.1"
-datumesh-core = { version = "0.3.8", features = ["sign"] }
+datumesh-engine = "0.8.0"
+datumesh-store = "0.8.0"
+datumesh-core = { version = "0.4.0", features = ["sign"] }
 ```
 
 A publisher's two stored functions (net price and tax per item), a computed function adding them in a toy language `sum`, its runtime, and the engine answering the computed cell; the receipt it signs then verifies at level `recomputed` with the engine as the resolver:

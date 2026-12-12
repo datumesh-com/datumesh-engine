@@ -1,7 +1,7 @@
 #!/bin/sh
 # Packaging test: `cargo package`, unpack the .crate in a fresh directory, build a new
-# project that depends on the packaged datumesh-engine and on datumesh-store 0.6.0 and
-# datumesh-core 0.3.7 from crates.io, and run the README example against PostgreSQL 16 in
+# project that depends on the packaged datumesh-engine and on datumesh-store 0.8.0 and
+# datumesh-core 0.4.0 from crates.io, and run the README example against PostgreSQL 16 in
 # a database of its own (empty: the example makes the schema), twice (it is idempotent).
 # The packaged crate must carry no test material.
 #

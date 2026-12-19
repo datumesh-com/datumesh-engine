@@ -107,6 +107,9 @@ struct State {
     /// Stored versions added while evaluations ran, with the revision: their receipt (none
     /// when it could not be read), to refuse answers of slices they fall into.
     added: Vec<(u64, Option<Arc<Receipt>>)>,
+    /// The revision of the last [`Memo::clear`]: an evaluation that began before it keeps
+    /// nothing (it may have read what the clear was for). Since 0.8.1.
+    cleared: u64,
 }
 
 impl Memo {
@@ -173,7 +176,8 @@ impl Memo {
     /// unless something they depend on was marked dirty since.
     pub(crate) fn end(&self, start: u64, learned: &[Entry]) {
         let mut s = self.lock();
-        if self.enabled() {
+        // Cleared since the evaluation began: what it read may be what the clear dropped.
+        if self.enabled() && start >= s.cleared {
             for e in learned {
                 if !e.memo() {
                     continue;
@@ -280,10 +284,12 @@ impl Memo {
         }
     }
 
-    /// Drops every answer.
+    /// Drops every answer, and refuses those of the evaluations running (since 0.8.1: they
+    /// began before the clear, so they may rest on what it dropped).
     pub(crate) fn clear(&self) {
         let mut s = self.lock();
         s.rev += 1;
+        s.cleared = s.rev;
         s.entries.clear();
         s.faults.clear();
         s.readers.clear();

@@ -183,6 +183,7 @@ pub fn datumesh_engine::Engine::get_cell(&self, &datumesh_core::model::Cell, cor
 pub fn datumesh_engine::Engine::get_cell_current(&self, &datumesh_core::model::Cell, &str) -> core::result::Result<datumesh_engine::Answer, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::manifest_asof(&self, &str, &str) -> core::result::Result<core::option::Option<alloc::vec::Vec<u8>>, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::manifest_asof_until(&self, &str, &str, std::time::Instant) -> core::result::Result<core::option::Option<alloc::vec::Vec<u8>>, datumesh_engine::EngineError>
+pub fn datumesh_engine::Engine::memo_known_through(&self, i64)
 pub fn datumesh_engine::Engine::memo_stats(&self) -> datumesh_engine::MemoStats
 pub fn datumesh_engine::Engine::resolve(&self, &datumesh_core::model::CellRef, core::option::Option<&str>) -> core::result::Result<core::option::Option<datumesh_core::model::Cell>, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::resolver_for(&self, &str) -> datumesh_engine::ReceiptResolver<'_>

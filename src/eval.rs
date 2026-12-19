@@ -302,6 +302,10 @@ struct Fresh {
     computed: bool,
     /// Its lineage check, as written with it: the lineage, the born order number and as-of instant.
     check: Option<(datumesh_store::Lineage, i64, String)>,
+    /// The asof it was computed as of, and the inputs it read (checked by [`Req::flush`] before it is
+    /// stored when one came from the memo; since 0.8.1).
+    asof: String,
+    inputs: Vec<Use>,
 }
 
 /// The lineage check of a stored computed version that a recheck found still valid and that has none (store 0.7.4):
@@ -384,6 +388,12 @@ pub(crate) struct Req<'e> {
     /// The order number horizon of the store, taken once for the request (see [`Frame::seq0`]): taken
     /// before any frame reads, it is at or below every frame's reads, so a check against it is conservative.
     horizon: Option<Option<i64>>,
+    /// The order number through which the memo knew every stored version when the request began
+    /// ([`Engine::memo_known_through`]); the request's horizon is never above it. Since 0.8.1.
+    through: Option<i64>,
+    /// The hashes of the answers this request took from the memo: before a result reading one is
+    /// stored, the store is asked whether it is still the input's version (since 0.8.1).
+    from_memo: HashSet<String>,
 }
 
 /// How an input of a version compares as of the asof.
@@ -468,6 +478,8 @@ impl<'e> Req<'e> {
             closures: HashMap::new(),
             current: false,
             horizon: None,
+            through: eng.memo_through(),
+            from_memo: HashSet::new(),
         }
     }
 
@@ -618,6 +630,9 @@ impl<'e> Req<'e> {
             return Ok(Lookup::Eval(desc));
         }
         if let Some(d) = self.memo_done(id, asof)? {
+            if let Done::Value(a) = &d {
+                self.from_memo.insert(a.hash.clone());
+            }
             self.set_done(asof, id, d.clone());
             return Ok(Lookup::Ready(d));
         }
@@ -1097,7 +1112,9 @@ impl<'e> Req<'e> {
             return Ok(h);
         }
         let h = match self.eng.store.seq_horizon() {
-            Ok(h) => Some(h),
+            // Never above what the memo knew when the request began (since 0.8.1): an answer the
+            // request took from the memo may predate a version above that.
+            Ok(h) => Some(self.through.map_or(h, |t| h.min(t))),
             Err(datumesh_store::Error::Unsupported(_)) => None,
             Err(e) => return Err(StoreError::new("seq_horizon", e).into()),
         };
@@ -1112,6 +1129,12 @@ impl<'e> Req<'e> {
     /// a read as of an instant before that check, or one of the past, uses the version's born values.
     /// The check and the high-water are read as of the asof: a write recorded later than the check, or
     /// later in order, is not in the check, so the walk decides. Nothing is stored. `None`: walk it.
+    ///
+    /// Since 0.8.1 the check is not taken on its word alone: each direct input the receipt cites must
+    /// still be its input's version as of the asof, unless the version answering now was recorded after
+    /// the computation began ([`Req::inputs_hold`]). A check written by a process whose memo held an input
+    /// another process had replaced (engine 0.8.0 and earlier) is so found stale, whatever its order
+    /// numbers say, and the walk computes the cell again.
     fn held_ans(
         &mut self,
         f: &Frame,
@@ -1121,24 +1144,10 @@ impl<'e> Req<'e> {
         if self.scope.is_some() || self.asof_dependent(f) {
             return Ok(None);
         }
-        let moved = f.asof.as_str() >= row.checked_recorded.as_str();
-        let (seq, rec) = if moved {
-            (row.checked_seq, row.checked_recorded.as_str())
-        } else {
-            (row.born_seq, row.born_recorded.as_str())
-        };
-        // The current high-water is read from the function table; an instant reads the versions it saw.
-        let at = if moved && self.current { None } else { Some(f.asof.as_str()) };
-        let hw = match self.eng.store.high_water(&row.lineage, at) {
-            Ok(hw) => hw,
-            Err(datumesh_store::Error::Unsupported(_)) => return Ok(None),
-            Err(e) => return Err(StoreError::new("high_water", e).into()),
-        };
-        let fresh = hw.fn_seq <= seq
-            && (at.is_none() || hw.fn_recorded.as_str() <= rec)
-            && hw.name_tx.as_str() <= rec
-            && hw.host_at.as_str() <= rec;
-        if !fresh {
+        if !self.row_fresh(&f.asof, row)? {
+            return Ok(None);
+        }
+        if !self.inputs_hold(&f.asof, cand, row)? {
             return Ok(None);
         }
         let r = &cand.receipt;
@@ -1167,6 +1176,97 @@ impl<'e> Req<'e> {
             memo: false,
             lin: Some(lin),
         })))
+    }
+
+    /// Whether the lineage check `row` of a computed version finds it fresh as of `asof`: no function,
+    /// name binding or host of its lineage moved since the check's point (see [`Req::held_ans`]). One
+    /// statement ([`datumesh_store::Store::high_water`]); a store without it answers no.
+    fn row_fresh(&mut self, asof: &str, row: &datumesh_store::CheckRow) -> Result<bool, EngineError> {
+        let moved = asof >= row.checked_recorded.as_str();
+        let (seq, rec) = if moved {
+            (row.checked_seq, row.checked_recorded.as_str())
+        } else {
+            (row.born_seq, row.born_recorded.as_str())
+        };
+        // The current high-water is read from the function table; an instant reads the versions it saw.
+        let at = if moved && self.current { None } else { Some(asof) };
+        let hw = match self.eng.store.high_water(&row.lineage, at) {
+            Ok(hw) => hw,
+            Err(datumesh_store::Error::Unsupported(_)) => return Ok(false),
+            Err(e) => return Err(StoreError::new("high_water", e).into()),
+        };
+        Ok(hw.fn_seq <= seq
+            && (at.is_none() || hw.fn_recorded.as_str() <= rec)
+            && hw.name_tx.as_str() <= rec
+            && hw.host_at.as_str() <= rec)
+    }
+
+    /// Whether every direct input the receipt `cand` cites still stands as of `asof`, for a version
+    /// whose lineage check `row` found it fresh (since 0.8.1, the stale read of 0.7.0). An input stands
+    /// when it is still its cell's version as of the asof, or when the version answering now was
+    /// recorded after the computation began (its order number above `born_seq`): such a change is the
+    /// lineage check's to judge, and early cutoff may have kept the version across it. An input
+    /// replaced by a version that was already in the store when the computation began was not read
+    /// from the store: the computation took it from a memo that did not know of the change.
+    ///
+    /// - A stored input: its version as of the asof (one statement).
+    /// - A computed input: its computed version as of the asof and that version's own lineage check,
+    ///   which must find it fresh too (two statements). A computed version records no order number;
+    ///   another version answering stands when its check was born after this one's.
+    /// - A slice is not looked into: its lineage check judges it (early cutoff keeps a version across a
+    ///   change of members, and a row a recheck backfills is born after that change).
+    ///
+    /// A stored input replaced by a version of the same value stands too (a recheck that kept the
+    /// version and backfilled its row is born after the correction). A version without a row that a
+    /// recheck kept by early cutoff across a change of a stored input's value is walked on each read
+    /// in a fresh engine (it cannot be told from a stale one by its row).
+    ///
+    /// The cost is bounded by the number of direct inputs, not by the depth or the width of the
+    /// lineage. A receipt or descriptor that cannot be read answers no (the walk decides).
+    fn inputs_hold(&mut self, asof: &str, cand: &Parsed, row: &datumesh_store::CheckRow) -> Result<bool, EngineError> {
+        let born = row.born_seq;
+        let inputs: Vec<String> = cand.receipt.inputs().to_vec();
+        for h in &inputs {
+            if h.starts_with("slice:") {
+                // A slice is judged by the lineage check alone: early cutoff keeps a version across a change of
+                // its members, and a check row written by a recheck (a backfill) is born after that change, so
+                // order numbers cannot tell a stale read from a kept one without reading the members.
+                continue;
+            }
+            let Some(input) = self.receipt(h)? else { return Ok(false) };
+            let cell = input.receipt.cell().clone();
+            let id = cell.id();
+            let Some(desc) = self.eng.descriptor_of(&cell.fn_hash)? else { return Ok(false) };
+            if desc.lang == STORED {
+                let found = self
+                    .eng
+                    .store
+                    .stored_asof_with_receipt(&id, asof)
+                    .map_err(|e| StoreError::new("stored_asof", e))?;
+                match found {
+                    Some((v, _)) if v.receipt_hash == *h || v.seq > born => {}
+                    // A correction to the same value (a recheck that kept the version may be born after it).
+                    Some((v, bytes)) if !v.withdrawn => {
+                        if self.eng.parsed(&v.receipt_hash, &bytes)?.receipt.value() != input.receipt.value() {
+                            return Ok(false);
+                        }
+                    }
+                    _ => return Ok(false),
+                }
+                continue;
+            }
+            match self.eng.store.held_check(&id, asof) {
+                Ok(Some((v, Some(check)))) if v.receipt_hash == *h => {
+                    if !self.row_fresh(asof, &check)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(Some((_, Some(check)))) if check.born_seq > born => {}
+                Ok(_) | Err(datumesh_store::Error::Unsupported(_)) => return Ok(false),
+                Err(e) => return Err(StoreError::new("held_check", e).into()),
+            }
+        }
+        Ok(true)
     }
 
     /// Records that the stored version `r` of frame `f`'s cell was found fresh at the frame's horizon
@@ -2104,6 +2204,8 @@ impl<'e> Req<'e> {
             bytes: bytes.clone(),
             computed: how.computed,
             check,
+            asof: f.asof.clone(),
+            inputs: facts.inputs.clone(),
         });
         Ok(Arc::new(Ans {
             id: f.id.clone(),
@@ -2322,6 +2424,84 @@ impl<'e> Req<'e> {
         self.scope.is_some() || (!self.current && !self.eng.store_past_reads)
     }
 
+    /// Before anything is stored (since 0.8.1, the stale read of 0.7.0): a new receipt that read a
+    /// stored cell from the memo is kept only while that cell's version as of the asof it was read at
+    /// is still the one read (or one of the same value). Otherwise another process wrote a version the
+    /// memo did not know of: the receipt is not stored, nor any new receipt that read it, the value is
+    /// answered all the same (it is computed again by the next request), and the memo is cleared
+    /// (what this request learned goes with it, [`crate::memo`]). Inputs read from the store in this
+    /// request are not asked again: the order number the result is born at is below any version they
+    /// missed, so later reads judge it by its lineage check. One statement for each distinct stored
+    /// input taken from the memo by a request that makes a new receipt; none otherwise.
+    fn drop_stale_fresh(&mut self) -> Result<(), EngineError> {
+        if self.from_memo.is_empty() || self.fresh.is_empty() {
+            return Ok(());
+        }
+        let mut dropped: HashSet<String> = HashSet::new();
+        let mut stands: HashMap<String, bool> = HashMap::new();
+        let mut stale = false;
+        for f in std::mem::take(&mut self.fresh) {
+            let mut keep = true;
+            for u in &f.inputs {
+                let Use::Cell { id, cell, hash, value, at: None } = u else { continue };
+                if dropped.contains(hash) {
+                    keep = false;
+                    break;
+                }
+                if !self.from_memo.contains(hash) {
+                    continue;
+                }
+                let ok = match stands.get(hash) {
+                    Some(ok) => *ok,
+                    None => {
+                        let ok = self.memo_input_stands(id, cell, hash, value, &f.asof)?;
+                        stands.insert(hash.clone(), ok);
+                        ok
+                    }
+                };
+                if !ok {
+                    stale = true;
+                    keep = false;
+                    break;
+                }
+            }
+            if keep {
+                self.fresh.push(f);
+            } else {
+                dropped.insert(f.hash.clone());
+            }
+        }
+        if stale {
+            tracing::warn!(target: "datumesh_engine", dropped = dropped.len(),
+                "an input read from the memo was replaced in the store: nothing it reached is stored; memo cleared");
+            self.backfill.clear();
+            self.eng.memo.clear();
+        }
+        Ok(())
+    }
+
+    /// Whether the memo's answer `hash` (value `value`) of the cell `id` is still its version as of
+    /// `asof` in the store, or one of the same value. Only a stored cell is asked; a computed one
+    /// stands (its stored inputs are asked where they were read).
+    fn memo_input_stands(
+        &mut self,
+        id: &str,
+        cell: &Cell,
+        hash: &str,
+        value: &Scalar,
+        asof: &str,
+    ) -> Result<bool, EngineError> {
+        match self.eng.descriptor_of(&cell.fn_hash)? {
+            Some(d) if d.lang == STORED => {}
+            _ => return Ok(true),
+        }
+        match self.eng.store.stored_asof(id, asof).map_err(|e| StoreError::new("stored_asof", e))? {
+            Some(v) if v.receipt_hash == hash => Ok(true),
+            Some(v) if !v.withdrawn => Ok(self.receipt(&v.receipt_hash)?.is_some_and(|p| p.receipt.value() == value)),
+            _ => Ok(false),
+        }
+    }
+
     /// Writes the request's new manifests, receipts and computed versions: manifests and
     /// receipts first (inputs before the receipts reading them), then the versions.
     pub(crate) fn flush(&mut self) -> Result<(), EngineError> {
@@ -2343,6 +2523,7 @@ impl<'e> Req<'e> {
             self.slice_reads.clear();
             return Ok(());
         }
+        self.drop_stale_fresh()?;
         // Nothing is written when a receipt would be (SPEC 9.9): the store refuses the receipts
         // under a suspended namespace, and the manifests (not refused) are not written before.
         if !self.fresh.is_empty() {

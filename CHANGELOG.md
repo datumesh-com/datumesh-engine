@@ -2,6 +2,33 @@
 
 All notable changes to `datumesh-engine`.
 
+## 0.8.1 (unreleased)
+
+Patch: the stale read (datumesh-local 0.7.1, item 1). A long-lived process whose memo held an input that another
+process had replaced computed from the old input and stored the result with a lineage check that later readers, even
+fresh processes, took as fresh. Same dependencies as 0.8.0; no store change. One new method.
+
+- **`Engine::memo_known_through(seq)`.** The caller tells the engine the store's order number through which its memo
+  knows every stored version (it compared the store's horizon with the one it last saw and cleared the memo if another
+  process wrote). A computation's born order number is then never above it, so a version the memo may have missed is
+  above the check and the next read walks. Untold, the engine behaves as 0.8.0.
+- **A clear refuses what running evaluations learned.** An evaluation that began before `clear_memo` keeps nothing in
+  the memo (it may have read what the clear was for).
+- **Not stored when the memo was stale.** Before a request stores a new receipt, each stored input it took from the
+  memo is compared with the store's version as of its asof (one statement each, only for inputs from the memo). If it
+  was replaced (by a version of another value), that receipt and every new receipt that read it are not stored, the
+  value is still answered, and the memo is cleared.
+- **A held version's check is not taken on its word.** On the two-statement held path, each direct input the receipt
+  cites must still be its input's version as of the asof, unless the version answering now was recorded after the
+  computation began (early cutoff keeps a version across such a change): a stored input by its version (one
+  statement; a replacement of the same value stands too), a computed input by its computed version and that version's
+  own lineage check (two). A slice is judged by the lineage check alone (early cutoff keeps a version across a change
+  of members, and a backfilled row is born after it). Otherwise the version is walked,
+  and computed again if an input changed. This mends stores that already hold such a version. The cost grows with the
+  number of direct inputs, never with depth or width. A stale chain stored by one 0.8.0 request (an inner computed cell
+  and its reader, both from the stale memo) is mended when the inner cell is read; a read of the outer cell alone
+  looks one level down only.
+
 ## 0.8.0 (2026-12-12)
 
 Built on datumesh-core 0.4.0 and datumesh-store 0.8.0 from crates.io.

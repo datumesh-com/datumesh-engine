@@ -209,9 +209,22 @@
 //! pattern: a correction to day ten of a running total drops days ten onwards only. Dropped answers are rechecked from memory before the
 //! store is asked, so after a change that early cutoff stops, the unchanged part of a graph
 //! costs no store query. Evaluations running across an invalidation cannot keep what they
-//! read (revision marks). A process that writes versions without telling the engine leaves its
-//! memo stale until [`Engine::clear_memo`]; [`EngineBuilder::memo_capacity`]`(0)` validates
-//! every request through the store instead.
+//! read (revision marks), nor can those running across [`Engine::clear_memo`] (since 0.8.1).
+//! A process that writes versions without telling the engine leaves its memo stale until
+//! [`Engine::clear_memo`]; [`EngineBuilder::memo_capacity`]`(0)` validates every request through
+//! the store instead. A process sharing its store with other writers (datumesh-local's `serve`
+//! and `mcp`) compares the store's order-number horizon ([`datumesh_store::Store::seq_horizon`])
+//! with the one it last saw at the start of each request, clears the memo when another process
+//! wrote, and tells the engine with [`Engine::memo_known_through`]; a computation's lineage check
+//! is then born no later than that point, so a version the memo may have missed is above it.
+//!
+//! Since 0.8.1 three guards keep a stale memo from reaching the store (the stale read of
+//! datumesh-local 0.7.0): (1) the born order number above; (2) a new receipt that read a stored
+//! cell from the memo is not stored when that cell's version is no longer the one read (or one
+//! of its value), and the memo is cleared; (3) a held version's lineage check is not taken on its
+//! word: each direct input its receipt cites must still be its input's version as of the asof,
+//! unless the version answering now was recorded after the computation began. (3) also mends a
+//! store that already holds such a version: it is computed again on its next read.
 //!
 //! Early-cutoff records need not be persisted: a version kept because its recomputed value is
 //! the same stays the version in the store, so a fresh engine (after a restart) validates the

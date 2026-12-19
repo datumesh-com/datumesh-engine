@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use datumesh_core::{
@@ -243,6 +244,7 @@ impl EngineBuilder {
             store_past_reads: self.store_past_reads,
             accepted: RwLock::new(self.accepted),
             memo: Memo::new(self.memo_capacity),
+            memo_through: AtomicI64::new(MEMO_THROUGH_UNKNOWN),
             descriptors: Cache::new(DESCRIPTOR_CACHE),
             receipts: Cache::new(RECEIPT_CACHE),
             asof_dependent: Cache::new(DESCRIPTOR_CACHE),
@@ -275,6 +277,9 @@ pub struct Engine {
     /// [`Engine::set_accepted_licences`].
     pub(crate) accepted: RwLock<BTreeSet<String>>,
     pub(crate) memo: Memo,
+    /// The order number through which the memo knows every stored version ([`Engine::memo_known_through`]);
+    /// [`MEMO_THROUGH_UNKNOWN`] until told. Since 0.8.1.
+    pub(crate) memo_through: AtomicI64,
     /// Parsed descriptors by function hash (immutable: content-addressed).
     pub(crate) descriptors: Cache<Arc<FunctionDescriptor>>,
     /// Parsed receipts by hash (immutable: content-addressed).
@@ -288,6 +293,8 @@ pub struct Engine {
 
 /// The language of stored functions, answered by the engine itself.
 pub(crate) const STORED: &str = "stored";
+/// The memo's order number before the engine is told one.
+pub(crate) const MEMO_THROUGH_UNKNOWN: i64 = i64::MIN;
 const DESCRIPTOR_CACHE: usize = 10_000;
 const RECEIPT_CACHE: usize = 100_000;
 
@@ -779,9 +786,35 @@ impl Engine {
         ReceiptResolver { eng: self, asof: asof.to_string(), ready: std::sync::OnceLock::new() }
     }
 
-    /// Drops every memoised answer.
+    /// Drops every memoised answer. Since 0.8.1 the evaluations running when it is called keep
+    /// nothing in the memo either (they began before the clear).
     pub fn clear_memo(&self) {
         self.memo.clear();
+    }
+
+    /// Tells the engine that its memo knows every stored version whose order number
+    /// ([`Store::seq_horizon`]) is at or below `seq`: each was either reported with
+    /// [`stored_version_added`](Engine::stored_version_added) or written before the memo was last
+    /// cleared. Since 0.8.1.
+    ///
+    /// A process that shares its store with other writers calls it at the start of each request,
+    /// after it has compared the store's horizon with the one it last saw and cleared the memo if
+    /// another process wrote (datumesh-local 0.7.1 does). Once told, a computation records as its
+    /// born order number (the lineage check, [`Store::put_computed_checked`]) the lesser of the
+    /// store's horizon and the `seq` it was last told before the request began: a version
+    /// written after the memo last caught up, and that the memo may not know, is then above it,
+    /// and later reads judge the result by it instead of trusting it. Untold (the default), the
+    /// born order number is the store's horizon, as before 0.8.1.
+    pub fn memo_known_through(&self, seq: i64) {
+        self.memo_through.store(seq, Ordering::SeqCst);
+    }
+
+    /// The order number last given to [`memo_known_through`](Engine::memo_known_through), if any.
+    pub(crate) fn memo_through(&self) -> Option<i64> {
+        match self.memo_through.load(Ordering::SeqCst) {
+            MEMO_THROUGH_UNKNOWN => None,
+            s => Some(s),
+        }
     }
 
     /// Sizes of the memo and of the dirty set.

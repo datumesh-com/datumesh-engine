@@ -382,6 +382,7 @@ pub trait datumesh_engine::Runtime: core::marker::Send + core::marker::Sync
 pub fn datumesh_engine::Runtime::asof_dependent(&self, &datumesh_core::descriptor::FunctionDescriptor) -> bool
 pub fn datumesh_engine::Runtime::evaluate(&self, &datumesh_core::descriptor::FunctionDescriptor, &datumesh_core::model::Cell, &mut dyn datumesh_engine::Inputs, &mut datumesh_engine::Budget) -> core::result::Result<datumesh_core::model::Scalar, datumesh_engine::EvalError>
 pub fn datumesh_engine::Runtime::lang(&self) -> &str
+pub fn datumesh_engine::also_computed(alloc::vec::Vec<datumesh_core::model::Args>)
 pub fn datumesh_engine::keep_unstored<T>(impl core::ops::function::FnOnce() -> T) -> (T, datumesh_engine::Unstored)
 pub type datumesh_engine::SlicePattern = alloc::collections::btree::map::BTreeMap<alloc::string::String, datumesh_engine::Pattern>
 pub type datumesh_engine::SummaryFn = (dyn core::ops::function::Fn(&datumesh_core::model::Cell) -> alloc::string::String + core::marker::Send + core::marker::Sync)

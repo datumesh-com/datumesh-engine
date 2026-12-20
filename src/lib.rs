@@ -363,6 +363,6 @@ pub use engine::{
     DEFAULT_FUEL, DEFAULT_MEMO_CAPACITY, DEFAULT_WORK_FACTOR,
 };
 pub use error::{ConfigError, EngineError, EvalError, StoreError};
-pub use runtime::{Budget, FnBinding, Input, Inputs, Member, Pattern, Runtime, SlicePattern};
+pub use runtime::{also_computed, Budget, FnBinding, Input, Inputs, Member, Pattern, Runtime, SlicePattern};
 pub use unstored::{keep_unstored, Unstored};
 pub use whatif::{Overrides, ScenarioAnswer, ScenarioOverride, Solve};

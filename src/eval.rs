@@ -394,6 +394,10 @@ pub(crate) struct Req<'e> {
     /// The hashes of the answers this request took from the memo: before a result reading one is
     /// stored, the store is asked whether it is still the input's version (since 0.8.1).
     from_memo: HashSet<String>,
+    /// The other cells the runtimes said their evaluations also computed
+    /// ([`also_computed`](crate::also_computed)): answered in this request once its cell is (see
+    /// [`Req::run_companions`]). Since 0.8.1.
+    companions: Vec<Pend>,
 }
 
 /// How an input of a version compares as of the asof.
@@ -480,6 +484,7 @@ impl<'e> Req<'e> {
             horizon: None,
             through: eng.memo_through(),
             from_memo: HashSet::new(),
+            companions: Vec::new(),
         }
     }
 
@@ -734,6 +739,27 @@ impl<'e> Req<'e> {
         self.done_at(&asof, &id)
             .cloned()
             .ok_or_else(|| EngineError::Runtime { cell_id: id, message: "no answer".into() })
+    }
+
+    /// Answers the cells the runtimes said their evaluations also computed
+    /// ([`also_computed`](crate::also_computed)), each as a root of its own with a budget of its own (as a
+    /// request of its own would have), at the asof the evaluation was made at, so they read what it read: the
+    /// slices this request read are read once. A cell already answered is skipped; the first that fails ends
+    /// them (the cell asked for is answered already; the rest are answered when asked). Since 0.8.1.
+    pub(crate) fn run_companions(&mut self) {
+        while !self.companions.is_empty() {
+            let list = std::mem::take(&mut self.companions);
+            for p in list {
+                if self.done_at(&p.asof, &p.id).is_some() {
+                    continue;
+                }
+                self.budget = Budget::with_work(self.eng.fuel, self.eng.work_limit);
+                if self.run_roots(vec![p], false).is_err() {
+                    self.companions.clear();
+                    return;
+                }
+            }
+        }
     }
 
     /// Runs the roots, the last first. A root whose frames would pass the depth limit is set
@@ -1912,7 +1938,8 @@ impl<'e> Req<'e> {
             fault_deps: Vec::new(),
             unmemo: false,
         };
-        let result = rt.evaluate(&f.desc, &f.cell, &mut reader, &mut budget);
+        let (result, also) =
+            crate::runtime::collecting_also(|| rt.evaluate(&f.desc, &f.cell, &mut reader, &mut budget));
         let Reader {
             read,
             names,
@@ -1927,6 +1954,21 @@ impl<'e> Req<'e> {
             unmemo,
             ..
         } = reader;
+        // The other rows the evaluation computed (`also_computed`): answered after the request's cell, where the
+        // request stores what it answers.
+        if !also.is_empty() && !self.stores_nothing() && stop.is_none() {
+            for args in also {
+                if args == f.cell.args {
+                    continue;
+                }
+                let cell = Cell { args, ..f.cell.clone() };
+                if check_args(&cell, &f.desc).is_err() {
+                    continue;
+                }
+                let id = cell.id();
+                self.companions.push(Pend { cell, id, desc: f.desc.clone(), asof: f.asof.clone() });
+            }
+        }
         let fail = |e: EvalError| engine_error(e, &f.id);
         // Exhaustion wins over anything the runtime made of it.
         if budget.is_exhausted() {

@@ -462,3 +462,36 @@ impl fmt::Debug for Budget {
             .finish()
     }
 }
+
+thread_local! {
+    /// The rows the runtime evaluating on this thread said it also computed ([`also_computed`]).
+    static ALSO: std::cell::RefCell<Option<Vec<Args>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tells the engine, from inside [`Runtime::evaluate`], the other cells of the evaluated
+/// function (by their arguments) that this evaluation computed as well: for a runtime that
+/// computes a function's whole table at once (as `lang: python` does). The engine then answers
+/// each in the same request, once the cell asked for is answered, at the same asof, each
+/// evaluated as a cell of its own (the runtime is asked for it, with its own reads, receipt and
+/// budget), so the runtime answers them from the table it holds, and the slices the request read
+/// are read once. A request that stores nothing (a scenario, a past read) ignores them, as it
+/// does arguments that do not fit the signature, and a call outside an evaluation is ignored.
+///
+/// A free function rather than a method of [`Inputs`], so that every wrapper of a runtime's
+/// inputs passes it on without knowing of it: the engine evaluates on the calling thread, and the
+/// call is taken from that thread. Since 0.8.1.
+pub fn also_computed(rows: Vec<Args>) {
+    ALSO.with(|a| {
+        if let Some(list) = a.borrow_mut().as_mut() {
+            list.extend(rows);
+        }
+    });
+}
+
+/// Runs `f` (a runtime's `evaluate`), returning what it said it also computed.
+pub(crate) fn collecting_also<T>(f: impl FnOnce() -> T) -> (T, Vec<Args>) {
+    let outer = ALSO.with(|a| a.borrow_mut().replace(Vec::new()));
+    let out = f();
+    let rows = ALSO.with(|a| std::mem::replace(&mut *a.borrow_mut(), outer)).unwrap_or_default();
+    (out, rows)
+}

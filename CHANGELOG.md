@@ -6,8 +6,9 @@ All notable changes to `datumesh-engine`.
 
 Patch: the stale read (datumesh-local 0.7.1, item 1). A long-lived process whose memo held an input that another
 process had replaced computed from the old input and stored the result with a lineage check that later readers, even
-fresh processes, took as fresh. Same dependencies as 0.8.0; no store change. One new method, and one new function
-with its type for a past read's lineage (datumesh-local 0.7.1, item 4).
+fresh processes, took as fresh. Same dependencies as 0.8.0; no store change. One new method, one new function
+with its type for a past read's lineage (datumesh-local 0.7.1, item 4), and one function for a table computed at once
+(item 3).
 
 - **`keep_unstored(f)` and `Unstored`.** A read as of a past time stores nothing when the engine does not store past
   reads (the mesh's setting), so the receipts of the computed cells it evaluated and the manifests of the slices it
@@ -17,6 +18,12 @@ with its type for a past read's lineage (datumesh-local 0.7.1, item 4).
   manifests by slice entry, in memory. What is stored, memoised and answered is unchanged; a read that stores, and a
   scenario, keep nothing.
 
+- **`also_computed(rows)`: a table at once** (datumesh-local 0.7.1, item 3). A runtime that computes a function's whole
+  table in one evaluation (`lang: python`) calls it from `Runtime::evaluate` with the other rows' arguments; the
+  engine answers each in the same request once the cell asked for is answered, at the same asof, each as a cell of its
+  own (its reads, receipt and a budget of its own), so the slices the request read are read once and the rows' answers
+  share them in the memo. A request that stores nothing ignores them. A free function, taken from the calling thread,
+  so the wrappers of a runtime's inputs (a mesh's) pass it on unchanged.
 - **`Engine::memo_known_through(seq)`.** The caller tells the engine the store's order number through which its memo
   knows every stored version (it compared the store's horizon with the one it last saw and cleared the memo if another
   process wrote). A computation's born order number is then never above it, so a version the memo may have missed is

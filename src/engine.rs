@@ -529,6 +529,10 @@ impl Engine {
                 }
             }
             let done = req.run(cell.clone(), desc, unsigned)?;
+            // The other cells the evaluation computed (a table at once): answered and stored by this request.
+            if !unsigned {
+                req.run_companions();
+            }
             req.flush()?;
             Ok(done)
         })();

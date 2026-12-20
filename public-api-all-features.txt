@@ -360,6 +360,21 @@ pub fn datumesh_engine::SystemClock::fmt(&self, &mut core::fmt::Formatter<'_>) -
 impl core::marker::Copy for datumesh_engine::SystemClock
 impl datumesh_engine::Clock for datumesh_engine::SystemClock
 pub fn datumesh_engine::SystemClock::now(&self) -> alloc::string::String
+#[non_exhaustive] pub struct datumesh_engine::Unstored
+pub datumesh_engine::Unstored::manifests: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::vec::Vec<u8>>
+pub datumesh_engine::Unstored::receipts: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::vec::Vec<u8>>
+impl datumesh_engine::Unstored
+pub fn datumesh_engine::Unstored::is_empty(&self) -> bool
+impl core::clone::Clone for datumesh_engine::Unstored
+pub fn datumesh_engine::Unstored::clone(&self) -> Self
+impl core::cmp::Eq for datumesh_engine::Unstored
+impl core::cmp::PartialEq for datumesh_engine::Unstored
+pub fn datumesh_engine::Unstored::eq(&self, &Self) -> bool
+impl core::default::Default for datumesh_engine::Unstored
+pub fn datumesh_engine::Unstored::default() -> Self
+impl core::fmt::Debug for datumesh_engine::Unstored
+pub fn datumesh_engine::Unstored::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for datumesh_engine::Unstored
 pub const datumesh_engine::DEFAULT_DEPTH_LIMIT: usize
 pub const datumesh_engine::DEFAULT_FUEL: u64
 pub const datumesh_engine::DEFAULT_MEMO_CAPACITY: usize
@@ -389,5 +404,6 @@ impl datumesh_engine::Runtime for datumesh_engine::native_test::NativeTest
 pub fn datumesh_engine::native_test::NativeTest::asof_dependent(&self, &datumesh_core::descriptor::FunctionDescriptor) -> bool
 pub fn datumesh_engine::native_test::NativeTest::evaluate(&self, &datumesh_core::descriptor::FunctionDescriptor, &datumesh_core::model::Cell, &mut dyn datumesh_engine::Inputs, &mut datumesh_engine::Budget) -> core::result::Result<datumesh_core::model::Scalar, datumesh_engine::EvalError>
 pub fn datumesh_engine::native_test::NativeTest::lang(&self) -> &str
+pub fn datumesh_engine::keep_unstored<T>(impl core::ops::function::FnOnce() -> T) -> (T, datumesh_engine::Unstored)
 pub type datumesh_engine::SlicePattern = alloc::collections::btree::map::BTreeMap<alloc::string::String, datumesh_engine::Pattern>
 pub type datumesh_engine::SummaryFn = (dyn core::ops::function::Fn(&datumesh_core::model::Cell) -> alloc::string::String + core::marker::Send + core::marker::Sync)

@@ -22,6 +22,10 @@
 //! input name a function reads. [`Engine::get_cell`] takes a cell whose function hash is
 //! already pinned (the core's [`CellRef`](datumesh_core::CellRef) carries no hash).
 //!
+//! A read as of a past time stores nothing when the engine does not store past reads
+//! ([`EngineBuilder::store_past_reads`]); [`keep_unstored`] hands its caller, in memory, the
+//! receipts and manifests such a read made, so the answer's lineage can be shown (since 0.8.1).
+//!
 //! # Computed receipts
 //!
 //! `computed_by` is `<mesh host>#<key id>`, `publisher` the cell's namespace, `inputs` the
@@ -349,6 +353,7 @@ pub mod native_test;
 mod runtime;
 mod sign;
 mod slice;
+mod unstored;
 mod whatif;
 
 pub use acceptance::LOCAL_DERIVATION_LICENCE;
@@ -359,4 +364,5 @@ pub use engine::{
 };
 pub use error::{ConfigError, EngineError, EvalError, StoreError};
 pub use runtime::{Budget, FnBinding, Input, Inputs, Member, Pattern, Runtime, SlicePattern};
+pub use unstored::{keep_unstored, Unstored};
 pub use whatif::{Overrides, ScenarioAnswer, ScenarioOverride, Solve};

@@ -2518,6 +2518,17 @@ impl<'e> Req<'e> {
             self.eng.store.put_slice_definition(&s.slice).map_err(|e| StoreError::new("put_slice_definition", e))?;
         }
         if self.stores_nothing() {
+            // What a past read made is handed to a caller that asks for it (`keep_unstored`, since 0.8.1); a
+            // scenario's is not (its values are the scenario's).
+            if self.scope.is_none() && crate::unstored::keeping() {
+                crate::unstored::keep(
+                    self.fresh.iter().map(|f| (f.hash.as_str(), f.bytes.as_slice())),
+                    self.slice_reads
+                        .values()
+                        .filter(|s| s.set.is_some())
+                        .map(|s| (s.entry.as_str(), s.manifest.as_slice())),
+                );
+            }
             self.fresh.clear();
             self.backfill.clear();
             self.slice_reads.clear();

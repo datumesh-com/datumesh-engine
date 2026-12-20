@@ -6,7 +6,16 @@ All notable changes to `datumesh-engine`.
 
 Patch: the stale read (datumesh-local 0.7.1, item 1). A long-lived process whose memo held an input that another
 process had replaced computed from the old input and stored the result with a lineage check that later readers, even
-fresh processes, took as fresh. Same dependencies as 0.8.0; no store change. One new method.
+fresh processes, took as fresh. Same dependencies as 0.8.0; no store change. One new method, and one new function
+with its type for a past read's lineage (datumesh-local 0.7.1, item 4).
+
+- **`keep_unstored(f)` and `Unstored`.** A read as of a past time stores nothing when the engine does not store past
+  reads (the mesh's setting), so the receipts of the computed cells it evaluated and the manifests of the slices it
+  read were lost, and a computed receipt carries its issue time, so asking again gives another hash: the lineage of
+  such an answer could not be shown (`calc --asof` over a formula reading formulas). `keep_unstored` runs a closure
+  and returns, beside its result, what every such read made on the calling thread: the receipts by hash and the
+  manifests by slice entry, in memory. What is stored, memoised and answered is unchanged; a read that stores, and a
+  scenario, keep nothing.
 
 - **`Engine::memo_known_through(seq)`.** The caller tells the engine the store's order number through which its memo
   knows every stored version (it compared the store's horizon with the one it last saw and cleared the memo if another

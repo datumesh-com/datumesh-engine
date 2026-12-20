@@ -44,6 +44,11 @@ with its type for a past read's lineage (datumesh-local 0.7.1, item 4), and one 
   number of direct inputs, never with depth or width. A stale chain stored by one 0.8.0 request (an inner computed cell
   and its reader, both from the stale memo) is mended when the inner cell is read; a read of the outer cell alone
   looks one level down only.
+- **A Python function's cells are read in a build that cannot run it** (datumesh-local 0.7.1, item 8). When core
+  refuses a stored descriptor only because it is a Python function's (`code.lang` `python`, core's `python` feature
+  off), the engine reads it as a stored function's descriptor with the same signature and inputs: its stored cells are
+  answered with their receipts, a cell with no version is not covered, nothing is evaluated. It is cached by the
+  stored hash. Any other refusal stands; with core's `python` feature on, nothing changes. No API change.
 
 ## 0.8.0 (2026-12-12)
 

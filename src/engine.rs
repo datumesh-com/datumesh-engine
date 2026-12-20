@@ -293,6 +293,30 @@ pub struct Engine {
 
 /// The language of stored functions, answered by the engine itself.
 pub(crate) const STORED: &str = "stored";
+
+/// The stand-in of a Python function's descriptor that core refuses to parse (a build without core's `python`
+/// feature): a stored function's descriptor (`code.lang` `stored`) with the original's `inputs` and `signature`,
+/// checked by core. `None` unless the bytes are a JSON object of exactly `code`, `inputs` and `signature` with
+/// `code.lang` `python`. Its own hash is not the function's: the caller keys it by the hash it was stored under.
+fn python_stand_in(bytes: &[u8]) -> Option<FunctionDescriptor> {
+    use datumesh_core::json::{self, Value};
+    let Value::Object(members) = json::parse(bytes).ok()? else { return None };
+    let get = |k: &str| members.iter().find(|(m, _)| m == k).map(|(_, v)| v);
+    if members.len() != 3 || get("code")?.get("lang")?.as_str() != Some("python") {
+        return None;
+    }
+    let code = Value::Object(vec![
+        ("body".into(), Value::String(String::new())),
+        ("lang".into(), Value::String(STORED.into())),
+    ]);
+    FunctionDescriptor::from_value(&Value::Object(vec![
+        ("code".into(), code),
+        ("inputs".into(), get("inputs")?.clone()),
+        ("signature".into(), get("signature")?.clone()),
+    ]))
+    .ok()
+}
+
 /// The memo's order number before the engine is told one.
 pub(crate) const MEMO_THROUGH_UNKNOWN: i64 = i64::MIN;
 const DESCRIPTOR_CACHE: usize = 10_000;
@@ -618,7 +642,14 @@ impl Engine {
             return Ok(Some(d));
         }
         let Some(bytes) = self.store.descriptor(fn_hash) else { return Ok(None) };
-        let d = Arc::new(FunctionDescriptor::from_json(&bytes).map_err(EngineError::Invalid)?);
+        let d = match FunctionDescriptor::from_json(&bytes) {
+            Ok(d) => d,
+            // A Python function's descriptor that this build of core does not parse (its `python` feature off): the
+            // function's stored cells are answered as a stored function's, and nothing is evaluated (0.8.1, for
+            // datumesh-local 0.7.1 item 8). Cached by the stored hash, never the stand-in's.
+            Err(e) => python_stand_in(&bytes).ok_or(EngineError::Invalid(e))?,
+        };
+        let d = Arc::new(d);
         self.descriptors.insert(fn_hash.to_string(), d.clone());
         Ok(Some(d))
     }
@@ -926,5 +957,35 @@ impl Resolver for Engine {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod python_stand_in_tests {
+    use super::*;
+
+    const SIG: &str = r#"{"args": {"customer": {"type": "string", "valid": false}}, "order": ["customer"], "returns": {"type": "number", "unit": "1"}}"#;
+
+    fn python(lang: &str, extra: &str) -> Vec<u8> {
+        let text = format!(
+            r#"{{{extra}"code": {{"body": "def f():\n    return []\n", "lang": "{lang}", "sandbox_checksum": "sha256:{}"}}, "inputs": ["example.org/a"], "signature": {SIG}}}"#,
+            "0".repeat(64)
+        );
+        text.into_bytes()
+    }
+
+    #[test]
+    fn a_python_descriptor_stands_in_as_stored_with_its_signature_and_inputs() {
+        let d = python_stand_in(&python("python", "")).unwrap();
+        assert_eq!(d.lang, STORED);
+        assert_eq!(d.inputs, vec!["example.org/a".to_string()]);
+        assert!(d.signature.args.contains_key("customer"));
+    }
+
+    #[test]
+    fn nothing_else_stands_in() {
+        assert!(python_stand_in(b"not json").is_none());
+        assert!(python_stand_in(&python("formula", "")).is_none());
+        assert!(python_stand_in(&python("python", r#""x": 1, "#)).is_none());
     }
 }

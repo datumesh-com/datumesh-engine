@@ -2,7 +2,7 @@
 
 All notable changes to `datumesh-engine`.
 
-## 0.8.1 (unreleased)
+## 0.8.1 (2026-12-22)
 
 Patch: the stale read (datumesh-local 0.7.1, item 1). A long-lived process whose memo held an input that another
 process had replaced computed from the old input and stored the result with a lineage check that later readers, even

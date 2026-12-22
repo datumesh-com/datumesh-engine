@@ -166,3 +166,11 @@ required-features = ["native-test"]
 [[test]]
 name = "freshness_walk"
 required-features = ["native-test"]
+
+[[test]]
+name = "stale_memo_081"
+required-features = ["native-test"]
+
+[[test]]
+name = "unstored_081"
+required-features = ["native-test"]

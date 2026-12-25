@@ -7,10 +7,10 @@
 //! balance chain of 250 days (the balance does 8 steps, THEN reads the day before; the rows are charged in the movements). Then what must NOT
 //! be promised to help, pinned as it is: a chain charged BEFORE its read, a figure that needs more than the limit alone.
 //!
-//! Left out, said plainly: (1) "the store fails while keeping" (only a suspended namespace can be made through the public API; that is
-//! tried, mid-write, as one_request_written_together.rs does); (2) the text a person sees for `Some(0)` (it is local's; here only that the
-//! engine's error does not say "nothing was stored" when the switch is on, and does not advise asking again); (3) with the switch OFF whether
-//! `kept_at_limit` answers `None` or `Some(0)` is not pinned (the brief says both, for "no question stopped" and "stopped, kept nothing").
+//! Left out, said plainly: (1) a store that fails while keeping is made through the database (a trigger on `computed_versions`), and a namespace
+//! suspended mid-write is tried as one_request_written_together.rs does; (2) the text a person sees for `Some(0)` (it is local's; here only that the
+//! engine's error does not say "nothing was stored" when the switch is on, and does not advise asking again); (3) with the switch OFF `kept_at_limit` answers `None`; `Some(0)` only when an engine WITH the switch stopped and
+//! kept nothing (pinned in A4 and F1).
 //!
 //! Part A the chain of 50 (same engine, a fresh engine each question, `memo_capacity(0)`, switch off, a slice); B the balance chain and its
 //! day 251; C the inside-sum variants; D not promised; E never kept (what-if, other failures, `also_computed`, a fault); F instants; G
@@ -296,8 +296,9 @@ fn a3_the_same_with_the_memo_off() {
     );
 }
 
-/// A4. With the switch off (the default): three times the error, no row, the memo empty; the text still says nothing was stored; with the switch
-/// on it does not.
+/// A4. With the switch off (the default): three times the error, no row, the memo empty, and `kept_at_limit` says `None` though the question
+/// stopped. The text of the two limit errors never says "nothing was stored" (the error cannot know the switch); with the switch on it does not
+/// advise asking again either.
 #[test]
 fn a4_with_the_switch_off_a_stopped_question_stores_nothing() {
     let w = world();
@@ -309,10 +310,9 @@ fn a4_with_the_switch_off_a_stopped_question_stores_nothing() {
         assert!(t.stopped, "question {k}: {t:#?}");
         assert_eq!(counts(&w), base, "question {k}: no row");
         assert_eq!(e.memo_stats().entries, 0, "question {k}: the memo is empty");
-        assert!(t.text.contains("nothing was stored"), "as released: {}", t.text);
-        eprintln!("keep_at_limit: a4: switch off, kept_at_limit says {:?}", t.kept);
+        assert_eq!(t.kept, None, "question {k}: the switch is off: `None`, though the question stopped");
+        assert!(!t.text.contains("nothing was stored"), "the clause is gone whatever the switch: {}", t.text);
     }
-    // On: the text loses the clause, and (after Some(0) too) does not advise asking again.
     let on = keeping(&w, L, false);
     let t = ask(&w, &on, &top, None);
     assert!(t.stopped && !t.text.contains("nothing was stored"), "{}", t.text);
@@ -526,7 +526,7 @@ fn e3_a_question_that_fails_for_another_reason_keeps_nothing() {
     let e = w.engine_with(|b| b.keep_at_limit(true));
     let base = counts(&w);
     let (r, kept) = kept_at_limit(|| e.get(&at(&w, FAILING, 40), None));
-    assert!(matches!(r, Err(EngineError::Runtime(_))), "{r:?}");
+    assert!(matches!(r, Err(EngineError::Runtime { .. })), "{r:?}");
     assert_eq!(kept, None, "no question stopped at the limit");
     assert_eq!(counts(&w), base, "nothing kept for a runtime's failure");
 }
@@ -568,7 +568,7 @@ fn f1_a_named_asof_is_kept_only_when_past_reads_are_stored() {
     let base = counts(&w);
     let t = ask(&w, &off, &top, Some(&past));
     assert!(t.stopped, "{t:#?}");
-    assert_eq!(t.kept.unwrap_or(0), 0, "past reads off: nothing kept: {t:#?}");
+    assert_eq!(t.kept, Some(0), "past reads off, switch on: stopped and nothing kept: {t:#?}");
     assert_eq!(counts(&w), base, "no row");
     let on = w.engine_with(|b| b.fuel(L).keep_at_limit(true));
     let t = ask(&w, &on, &top, Some(&past));
@@ -663,6 +663,58 @@ fn g2_a_namespace_suspended_while_keeping_leaves_the_limits_error_and_no_orphan(
             .unwrap()
             .get(0);
         assert_eq!(orphans, 0, "delay {delay_ms} ms: a version without its receipt");
+    }
+}
+
+/// G3. The store fails while keeping (a trigger on `computed_versions` raises on INSERT; a second one only from the fifth row on): the
+/// answer is the limit's error, not the store's; nothing kept; no version without its receipt; the memo has no entries. With the trigger
+/// dropped the next try keeps something and the chain ends equal to the reference.
+#[test]
+fn g3_a_store_that_fails_while_keeping_leaves_the_limits_error() {
+    for (label, condition) in
+        [("every insert", "true"), ("from the fifth row", "(SELECT count(*) FROM computed_versions) >= 4")]
+    {
+        let w = world();
+        let mut c = w.db().client();
+        c.batch_execute(&format!(
+            "CREATE FUNCTION keep_fails() RETURNS trigger AS $$ BEGIN IF {condition} THEN RAISE EXCEPTION 'the store fails'; END IF; \
+             RETURN NEW; END $$ LANGUAGE plpgsql; \
+             CREATE TRIGGER keep_fails BEFORE INSERT ON computed_versions FOR EACH ROW EXECUTE FUNCTION keep_fails();"
+        ))
+        .unwrap();
+        let e = keeping(&w, L, false);
+        let top = at(&w, CHAIN, LINKS);
+        let t = ask(&w, &e, &top, None);
+        report(&format!("g3, {label}"), std::slice::from_ref(&t));
+        assert!(t.stopped, "{label}: the answer is the limit's error, not the store's: {t:#?}");
+        assert_eq!(t.kept, Some(0), "{label}: nothing kept: {t:#?}");
+        assert_eq!(e.memo_stats().entries, 0, "{label}: the memo has no entries");
+        let orphans: i64 = w
+            .db()
+            .client()
+            .query_one(
+                "SELECT count(*) FROM computed_versions cv LEFT JOIN receipts r ON r.hash = cv.receipt_hash WHERE r.hash IS NULL",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            orphans, 0,
+            "{label}: a version without its receipt (a receipt without a version is true and may stand)"
+        );
+        w.db()
+            .client()
+            .batch_execute("DROP TRIGGER keep_fails ON computed_versions; DROP FUNCTION keep_fails();")
+            .unwrap();
+        let ts = tries(&w, &|| keeping(&w, L, false), &top, 6);
+        assert!(ts[0].kept.unwrap_or(0) > 0, "{label}: with the trigger dropped the next try keeps something: {ts:#?}");
+        assert!(ts.last().unwrap().answered, "{label}: {ts:#?}");
+        let reference = world();
+        assert_eq!(
+            receipts_of(&w, &chain_figures(&w, CHAIN, LINKS)),
+            receipts_of(&reference, &chain_figures(&reference, CHAIN, LINKS)),
+            "{label}"
+        );
     }
 }
 

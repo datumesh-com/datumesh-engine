@@ -195,6 +195,7 @@ pub fn datumesh_engine::Budget::fmt(&self, &mut core::fmt::Formatter<'_>) -> cor
 pub struct datumesh_engine::Engine
 impl datumesh_engine::Engine
 pub fn datumesh_engine::Engine::builder(alloc::rcs::arc::Arc<(dyn datumesh_store::Store + core::marker::Send + core::marker::Sync)>, impl core::convert::Into<alloc::string::String>) -> datumesh_engine::EngineBuilder
+pub fn datumesh_engine::Engine::clear_kept(&self)
 pub fn datumesh_engine::Engine::clear_memo(&self)
 pub fn datumesh_engine::Engine::get(&self, &datumesh_core::model::CellRef, core::option::Option<&str>) -> core::result::Result<datumesh_engine::Answer, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::get_cell(&self, &datumesh_core::model::Cell, core::option::Option<&str>) -> core::result::Result<datumesh_engine::Answer, datumesh_engine::EngineError>
@@ -224,6 +225,7 @@ pub fn datumesh_engine::EngineBuilder::build(self) -> core::result::Result<datum
 pub fn datumesh_engine::EngineBuilder::clock(self, alloc::rcs::arc::Arc<dyn datumesh_engine::Clock>) -> Self
 pub fn datumesh_engine::EngineBuilder::depth_limit(self, usize) -> Self
 pub fn datumesh_engine::EngineBuilder::fuel(self, u64) -> Self
+pub fn datumesh_engine::EngineBuilder::kept_bytes(self, usize) -> Self
 pub fn datumesh_engine::EngineBuilder::kept_lists(self, usize) -> Self
 pub fn datumesh_engine::EngineBuilder::licence(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn datumesh_engine::EngineBuilder::manifests(self, datumesh_engine::ManifestPolicy) -> Self
@@ -276,6 +278,7 @@ pub fn datumesh_engine::Member::fmt(&self, &mut core::fmt::Formatter<'_>) -> cor
 impl core::marker::StructuralPartialEq for datumesh_engine::Member
 #[non_exhaustive] pub struct datumesh_engine::MemoStats
 pub datumesh_engine::MemoStats::approx_bytes: usize
+pub datumesh_engine::MemoStats::bytes: usize
 pub datumesh_engine::MemoStats::cells: usize
 pub datumesh_engine::MemoStats::dependent_edges: usize
 pub datumesh_engine::MemoStats::dirty: usize

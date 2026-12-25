@@ -22,10 +22,33 @@
 //! that contains it (`Slice::contains`); without the receipt, every such reader. Versions
 //! added while evaluations run are kept with their revision, and [`Memo::end`] refuses an
 //! answer one of whose slices contains one added after the evaluation began. Members of
-//! slices over computed functions are in the index like single inputs.
+//! slices over computed functions are in the index like single inputs, but not those of a list kept between requests: the
+//! list outlives its members' answers, and with them their way from the stored cells. An answer that read one depends on
+//! the stored functions the list rests on, any version of which ends the list too.
 //!
 //! Correctness does not depend on the memo: a miss validates the store's computed version
 //! (or computes one). The memo only saves that work, so losing it (a restart) is harmless.
+//!
+//! # The bound
+//!
+//! What is kept has a limit, in entries and in bytes by an estimate that counts each shared thing once
+//! ([`crate::size`]); past it the cells and the kept lists used least recently go. Dropping an answer must not break
+//! the way from a stored cell to the answers above it, which an invalidation walks: a dropped cell that others still
+//! read keeps its place in the index (not its answers) until none does, and one that leaves the index while an
+//! evaluation runs is marked dirty, so that an answer made from it meanwhile is not kept. A slice over a computed
+//! function is one place in the index, between its members and its readers, however many read it.
+//!
+//! # Kept lists
+//!
+//! The lists that requests read are kept too, so that many computed cells over one list read its members once. A kept list is one shared [`SliceRead`]: the answers that read it hold the same copy.
+//! One over a stored function holds facts of the store only (members, times, the members' licences), never a decision: names, licences accepted,
+//! declarations and a scenario's overrides are judged by each request. It is not told of writes: a list is used only
+//! after the store has said, in this request, that no version of the slice was stored since it was read
+//! (`Req::kept_slice`), and only as of its own asof or later; one a later version may change with the asof alone is
+//! never kept. One over a computed function holds its members' answers, and is used while nothing they rest on moved
+//! (`Req::list_stands`, one statement); it is dropped when the accepted licences change.
+//!
+//! The lock is held for map operations only: never while the store is asked, nor while what was dropped is freed.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -33,7 +56,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use datumesh_core::{Receipt, Slice};
 
 use crate::engine::MemoStats;
-use crate::eval::{Ans, FaultAns, Use};
+use crate::eval::{Ans, FaultAns, SliceRead, Use};
+use crate::size::{Ledger, Obj};
 
 /// What a request learned and the memo may keep: a value, or a fault (SPEC 15.12, memoised as
 /// a value is). Learned inputs come before the answers reading them.
@@ -65,6 +89,28 @@ impl Entry {
         }
     }
 
+    fn inputs(&self) -> &[Use] {
+        match self {
+            Entry::Value(a) => &a.inputs,
+            Entry::Fault(f) => &f.inputs,
+        }
+    }
+
+    /// The stored functions the kept lists over computed functions it read rest on.
+    pub(crate) fn fns(&self) -> impl Iterator<Item = &String> {
+        self.inputs().iter().flat_map(|u| match u {
+            Use::Slice(l) => l.fns().into_iter().flatten(),
+            Use::Cell { .. } => None.into_iter().flatten(),
+        })
+    }
+
+    fn obj(&self) -> Obj {
+        match self {
+            Entry::Value(a) => Obj::Ans(a.clone()),
+            Entry::Fault(f) => Obj::Fault(f.clone()),
+        }
+    }
+
     fn patterns(&self) -> Vec<&Arc<Slice>> {
         match self {
             Entry::Value(a) => a.patterns().collect(),
@@ -73,27 +119,71 @@ impl Entry {
     }
 }
 
+/// The most kept: see [`EngineBuilder::memo_capacity`](crate::EngineBuilder::memo_capacity), `kept_lists` and
+/// `kept_bytes`.
+pub(crate) struct Limits {
+    /// Answers; 0 turns the memo off.
+    pub(crate) entries: usize,
+    /// Members of kept lists; 0 keeps none.
+    pub(crate) members: usize,
+    /// Bytes of both, by the estimate.
+    pub(crate) bytes: usize,
+}
+
 pub(crate) struct Memo {
-    capacity: usize,
+    limits: Limits,
     state: Mutex<State>,
 }
 
+/// A cell id, or the entry of a slice over a computed function: one text, shared by the index.
+type Id = Arc<str>;
+
 /// A slice and the cells whose answers read it.
-type Readers = (Arc<Slice>, HashSet<String>);
+type Readers = (Arc<Slice>, HashSet<Id>);
+
+/// A cell's place: its answers and what reads what. It stays while there is an answer or a reader.
+#[derive(Default)]
+struct Node {
+    live: Vec<Arc<Ans>>,
+    /// Faults (SPEC 15.12) held: counted with the answers.
+    faults: Vec<Arc<FaultAns>>,
+    /// Answers dropped by an invalidation, kept as candidates to recheck (from memory) before the store's version
+    /// is looked at.
+    stale: Vec<Arc<Ans>>,
+    /// When it was last used (its key in `State::order`); 0 with no answer.
+    used: u64,
+    /// The cells whose answers read it.
+    readers: HashSet<Id>,
+    /// What its answers read: the other end of `readers`, and of `State::patterns`.
+    reads: Vec<Id>,
+    patterns: Vec<Arc<Slice>>,
+    /// The stored functions its answers follow (`State::functions`).
+    fns: Vec<Id>,
+}
+
+impl Node {
+    fn answers(&self) -> bool {
+        !(self.live.is_empty() && self.faults.is_empty())
+    }
+}
+
+/// A list kept, by slice id.
+struct Kept {
+    read: Arc<SliceRead>,
+    /// A sequence number of the function (`fn_seq`) at which the list was the slice's.
+    at: i64,
+    used: u64,
+}
 
 #[derive(Default)]
 struct State {
     rev: u64,
-    entries: HashMap<String, Vec<Arc<Ans>>>,
-    /// Faults (SPEC 15.12) held, by cell id: counted with the answers in `count`.
-    faults: HashMap<String, Vec<Arc<FaultAns>>>,
+    nodes: HashMap<Id, Node>,
+    /// The cells with answers (stale ones too) by when they were last used.
+    order: BTreeMap<u64, Id>,
+    tick: u64,
     count: usize,
-    /// Answers dropped by an invalidation, kept as candidates to recheck (from memory) before
-    /// the store's version is looked at.
-    stale: HashMap<String, Vec<Arc<Ans>>>,
     stale_count: usize,
-    /// Input cell id to the cells whose answers read it.
-    readers: HashMap<String, HashSet<String>>,
     edges: usize,
     /// Cell id to the revision at which it was last marked dirty.
     dirty: HashMap<String, u64>,
@@ -104,21 +194,49 @@ struct State {
     /// contains drops them.
     patterns: HashMap<String, HashMap<String, Readers>>,
     pattern_count: usize,
+    pattern_edges: usize,
+    /// Stored functions, by hash, with the cells whose answers read a kept list that rests on them: any new version of
+    /// one drops them.
+    functions: HashMap<Id, HashSet<Id>>,
+    function_edges: usize,
     /// Stored versions added while evaluations ran, with the revision: their receipt (none
     /// when it could not be read), to refuse answers of slices they fall into.
     added: Vec<(u64, Option<Arc<Receipt>>)>,
     /// The revision of the last [`Memo::clear`]: an evaluation that began before it keeps
     /// nothing (it may have read what the clear was for). Since 0.8.1.
     cleared: u64,
+    /// The kept lists, by slice id, and by when they were last used.
+    lists: HashMap<String, Kept>,
+    list_order: BTreeMap<u64, String>,
+    members: usize,
+    /// How many times the lists were cleared: a list read before a clear is not kept after it.
+    lists_cleared: u64,
+    /// The answers and lists held, each once.
+    held: Ledger,
 }
 
+/// What a kept list counts against the members' limit: its members, an empty one as one.
+fn cost(s: &SliceRead) -> usize {
+    s.members.len().max(1)
+}
+
+/// The estimate of a node with its key (the id's text, the entries of the map and of the order), of an edge (both
+/// ends) and of a pattern.
+const NODE_BYTES: usize = 480;
+const EDGE_BYTES: usize = 56;
+const PATTERN_BYTES: usize = 700;
+
 impl Memo {
-    pub(crate) fn new(capacity: usize) -> Memo {
-        Memo { capacity, state: Mutex::new(State::default()) }
+    pub(crate) fn new(limits: Limits) -> Memo {
+        Memo { limits, state: Mutex::new(State::default()) }
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        self.capacity > 0
+        self.limits.entries > 0
+    }
+
+    pub(crate) fn keeps_lists(&self) -> bool {
+        self.limits.members > 0
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -130,12 +248,10 @@ impl Memo {
         if !self.enabled() {
             return None;
         }
-        let s = self.lock();
-        s.entries
-            .get(cell_id)?
-            .iter()
-            .find(|a| a.lo.as_str() <= asof && a.hi.as_deref().is_none_or(|h| asof < h))
-            .cloned()
+        let mut s = self.lock();
+        let found = holding(&s.nodes.get(cell_id)?.live, asof)?;
+        s.touch(cell_id);
+        Some(found)
     }
 
     /// A fault for `cell_id` holding at `asof` (its names still to be checked).
@@ -143,12 +259,16 @@ impl Memo {
         if !self.enabled() {
             return None;
         }
-        let s = self.lock();
-        s.faults
+        let mut s = self.lock();
+        let found = s
+            .nodes
             .get(cell_id)?
+            .faults
             .iter()
             .find(|f| f.lo.as_str() <= asof && f.hi.as_deref().is_none_or(|h| asof < h))
-            .cloned()
+            .cloned()?;
+        s.touch(cell_id);
+        Some(found)
     }
 
     /// A dropped answer for `cell_id` that held at `asof` before it was dropped.
@@ -156,12 +276,7 @@ impl Memo {
         if !self.enabled() {
             return None;
         }
-        let s = self.lock();
-        s.stale
-            .get(cell_id)?
-            .iter()
-            .find(|a| a.lo.as_str() <= asof && a.hi.as_deref().is_none_or(|h| asof < h))
-            .cloned()
+        holding(&self.lock().nodes.get(cell_id)?.stale, asof)
     }
 
     /// Registers an evaluation; returns the revision it began at.
@@ -175,6 +290,7 @@ impl Memo {
     /// Ends an evaluation begun at `start`, keeping `learned` (inputs before their readers)
     /// unless something they depend on was marked dirty since.
     pub(crate) fn end(&self, start: u64, learned: &[Entry]) {
+        let mut gone = Vec::new();
         let mut s = self.lock();
         // Cleared since the evaluation began: what it read may be what the clear dropped.
         if self.enabled() && start >= s.cleared {
@@ -191,10 +307,13 @@ impl Memo {
                     .copied();
                 // A version added since, of a cell one of its slices contains.
                 for (rev, r) in s.added.iter().filter(|(rev, _)| *rev > start) {
-                    let hit = patterns.iter().any(|p| match r {
-                        Some(r) => p.fn_hash() == r.cell().fn_hash && p.contains(r),
-                        None => true,
-                    });
+                    let hit = match r {
+                        Some(r) => {
+                            let f = &r.cell().fn_hash;
+                            patterns.iter().any(|p| p.fn_hash() == f && p.contains(r)) || e.fns().any(|x| x == f)
+                        }
+                        None => !patterns.is_empty() || e.fns().next().is_some(),
+                    };
                     if hit {
                         mark = Some(mark.map_or(*rev, |m| m.max(*rev)));
                     }
@@ -204,10 +323,14 @@ impl Memo {
                     *d = (*d).max(m);
                     continue;
                 }
-                s.insert(e.clone(), self.capacity);
+                s.insert(e, &mut gone);
             }
+            // Only once all are in: an answer finds the inputs it was made from.
+            s.shrink(&self.limits, &mut gone);
         }
         s.finish(start);
+        drop(s);
+        drop(gone);
     }
 
     /// Ends an evaluation begun at `start` that keeps nothing.
@@ -216,10 +339,10 @@ impl Memo {
     }
 
     /// Whether [`invalidate`](Memo::invalidate) needs the receipt of the version added: some
-    /// answer read a slice over a stored function, or an evaluation is running.
+    /// answer read a slice over a stored function or a kept list, or an evaluation is running.
     pub(crate) fn wants_receipts(&self) -> bool {
         let s = self.lock();
-        s.pattern_count > 0 || !s.active.is_empty()
+        s.pattern_count > 0 || !s.functions.is_empty() || !s.active.is_empty()
     }
 
     /// A stored version of `cell_id` was added (its receipt `receipt`, when known): drops its
@@ -227,194 +350,454 @@ impl Memo {
     /// transitively. Without the receipt, every answer that read a slice over a stored
     /// function is dropped.
     pub(crate) fn invalidate(&self, cell_id: &str, receipt: Option<Arc<Receipt>>) {
+        let mut gone = Vec::new();
         let mut s = self.lock();
         s.rev += 1;
         let rev = s.rev;
         let track = !s.active.is_empty();
-        let mut queue = vec![cell_id.to_string()];
+        let mut queue: Vec<Id> = vec![Id::from(cell_id)];
         // The readers of slices the new version falls into.
-        let mut matched = Vec::new();
         match &receipt {
             Some(r) => {
                 if let Some(by_id) = s.patterns.get_mut(&r.cell().fn_hash) {
                     by_id.retain(|_, (slice, readers)| {
                         if slice.contains(r) {
-                            matched.extend(readers.drain());
+                            queue.extend(readers.drain());
                             false
                         } else {
                             true
                         }
                     });
+                    if by_id.is_empty() {
+                        s.patterns.remove(&r.cell().fn_hash);
+                    }
                 }
             }
             None => {
                 for (_, by_id) in s.patterns.drain() {
                     for (_, (_, readers)) in by_id {
-                        matched.extend(readers);
+                        queue.extend(readers);
                     }
                 }
             }
         }
+        s.pattern_edges -= queue.len() - 1;
+        // The readers of kept lists over computed functions that rest on its function.
+        let lists: Vec<HashSet<Id>> = match &receipt {
+            Some(r) => s.functions.remove(r.cell().fn_hash.as_str()).into_iter().collect(),
+            None => s.functions.drain().map(|(_, readers)| readers).collect(),
+        };
+        for readers in lists {
+            s.function_edges -= readers.len();
+            queue.extend(readers);
+        }
         s.pattern_count = s.patterns.values().map(HashMap::len).sum();
-        queue.extend(matched);
         if track {
             s.added.push((rev, receipt));
         }
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<Id> = HashSet::new();
         while let Some(c) = queue.pop() {
             if !seen.insert(c.clone()) {
                 continue;
             }
             if track {
-                s.dirty.insert(c.clone(), rev);
+                s.dirty.insert(c.to_string(), rev);
             }
-            if let Some(list) = s.entries.remove(&c) {
-                s.count -= list.len();
-                s.stale_count += list.len();
-                s.stale.entry(c.clone()).or_default().extend(list);
-            }
+            let Some(n) = s.nodes.get_mut(&c) else { continue };
+            let live = std::mem::take(&mut n.live);
             // A fault is dropped, not kept to recheck: it has no receipt to validate.
-            if let Some(list) = s.faults.remove(&c) {
-                s.count -= list.len();
-            }
-            if let Some(readers) = s.readers.remove(&c) {
-                s.edges -= readers.len();
-                queue.extend(readers);
-            }
+            let faults = std::mem::take(&mut n.faults);
+            let readers = std::mem::take(&mut n.readers);
+            let (l, f) = (live.len(), faults.len());
+            n.stale.extend(live);
+            s.count -= l + f;
+            s.stale_count += l;
+            s.edges -= readers.len();
+            s.let_go(faults.into_iter().map(Obj::Fault), &mut gone);
+            queue.extend(readers);
+            s.unindex(c);
         }
+        drop(s);
+        drop(gone);
     }
 
     /// Drops every answer, and refuses those of the evaluations running (since 0.8.1: they
-    /// began before the clear, so they may rest on what it dropped).
+    /// began before the clear, so they may rest on what it dropped). The lists stay.
     pub(crate) fn clear(&self) {
         let mut s = self.lock();
         s.rev += 1;
         s.cleared = s.rev;
-        s.entries.clear();
-        s.faults.clear();
-        s.readers.clear();
-        s.stale.clear();
-        s.patterns.clear();
+        let mut held = Ledger::default();
+        for k in s.lists.values() {
+            held.hold(Obj::List(k.read.clone()));
+        }
+        let gone = (
+            std::mem::take(&mut s.nodes),
+            std::mem::take(&mut s.order),
+            std::mem::take(&mut s.patterns),
+            std::mem::take(&mut s.functions),
+            std::mem::replace(&mut s.held, held),
+        );
         s.pattern_count = 0;
+        s.pattern_edges = 0;
+        s.function_edges = 0;
         s.count = 0;
         s.stale_count = 0;
         s.edges = 0;
+        drop(s);
+        drop(gone);
     }
 
     pub(crate) fn stats(&self) -> MemoStats {
         let s = self.lock();
-        let mut bytes = 0usize;
-        for (id, list) in &s.faults {
-            bytes += id.len() + 48;
-            for f in list {
-                bytes += std::mem::size_of::<FaultAns>()
-                    + f.id.len()
-                    + f.known.len()
-                    + f.lo.len()
-                    + f.hi.as_ref().map_or(0, String::len)
-                    + f.faulted.iter().map(|c| c.len() + 32).sum::<usize>()
-                    + f.names.len() * 64;
-            }
-        }
-        for (id, list) in &s.entries {
-            bytes += id.len() + 48;
-            for a in list {
-                bytes += std::mem::size_of::<Ans>()
-                    + a.bytes.len()
-                    + a.id.len()
-                    + a.hash.len()
-                    + a.tx.len()
-                    + a.asof.len()
-                    + a.lo.len()
-                    + a.hi.as_ref().map_or(0, String::len)
-                    + a.inputs
-                        .iter()
-                        .map(|u| match u {
-                            Use::Cell { id, hash, .. } => id.len() + hash.len() + std::mem::size_of_val(u) + 160,
-                            // Shared by the answers that read it: counted where it is held.
-                            Use::Slice(r) => r.shared_bytes(),
-                        })
-                        .sum::<usize>()
-                    + a.names
-                        .iter()
-                        .map(|((k, t), v)| k.len() + t.as_ref().map_or(0, String::len) + v.len() + 64)
-                        .sum::<usize>()
-                        / Arc::strong_count(&a.names).max(1);
-            }
-        }
-        for (k, set) in &s.readers {
-            bytes += k.len() + 48 + set.iter().map(|c| c.len() + 32).sum::<usize>();
-        }
-        bytes += s.dirty.keys().map(|k| k.len() + 40).sum::<usize>();
-        bytes += s.stale.values().flatten().map(|a| a.bytes.len() + 400).sum::<usize>();
-        bytes += s
-            .patterns
-            .values()
-            .flat_map(HashMap::values)
-            .map(|(p, r)| p.canonical().len() + r.len() * 80 + 120)
-            .sum::<usize>();
-        let fault_cells = s.faults.keys().filter(|k| !s.entries.contains_key(*k)).count();
+        let bytes = s.bytes();
         MemoStats {
             slice_patterns: s.pattern_count,
             stale: s.stale_count,
             entries: s.count,
-            cells: s.entries.len() + fault_cells,
+            cells: s.nodes.values().filter(|n| n.answers()).count(),
             dependent_edges: s.edges,
             dirty: s.dirty.len(),
             approx_bytes: bytes,
+            bytes,
+        }
+    }
+
+    /// The list kept of slice `id`, with the function's sequence number it was last known to stand at; and the count
+    /// of clears, for [`put_list`](Memo::put_list).
+    pub(crate) fn list(&self, id: &str) -> (u64, Option<(Arc<SliceRead>, i64)>) {
+        let mut guard = self.lock();
+        let s = &mut *guard;
+        let cleared = s.lists_cleared;
+        let Some(k) = s.lists.get_mut(id) else { return (cleared, None) };
+        s.tick += 1;
+        if let Some(key) = s.list_order.remove(&k.used) {
+            s.list_order.insert(s.tick, key);
+        }
+        k.used = s.tick;
+        (cleared, Some((k.read.clone(), k.at)))
+    }
+
+    /// The list `read` of slice `id` was found to stand at the function's sequence number `at`.
+    pub(crate) fn confirm_list(&self, id: &str, read: &Arc<SliceRead>, at: i64) {
+        let mut s = self.lock();
+        if let Some(k) = s.lists.get_mut(id).filter(|k| Arc::ptr_eq(&k.read, read)) {
+            k.at = k.at.max(at);
+        }
+    }
+
+    /// The list `read` of slice `id` no longer stands.
+    pub(crate) fn forget_list(&self, id: &str, read: &Arc<SliceRead>) {
+        let mut gone = Vec::new();
+        let mut s = self.lock();
+        if s.lists.get(id).is_some_and(|k| Arc::ptr_eq(&k.read, read)) {
+            s.drop_list(id, &mut gone);
+        }
+        drop(s);
+        drop(gone);
+    }
+
+    /// Keeps `read`, unless the lists were cleared since `cleared` or it is over a limit by itself; what was used least
+    /// recently goes first. Its order number was read before its members, so it stands for the function at that number
+    /// too. Returns the copy to use: the one held already when that is the same reading (two requests at once).
+    pub(crate) fn put_list(&self, cleared: u64, read: Arc<SliceRead>) -> Arc<SliceRead> {
+        let mut gone = Vec::new();
+        let mut guard = self.lock();
+        let s = &mut *guard;
+        if s.lists_cleared != cleared {
+            return read;
+        }
+        let id = read.slice.id().to_string();
+        if let Some(k) = s.lists.get(&id) {
+            if k.read.seq() > read.seq() {
+                return read;
+            }
+            if k.read.seq() == read.seq() && k.read.entry == read.entry && k.read.asof <= read.asof {
+                return k.read.clone();
+            }
+        }
+        s.drop_list(&id, &mut gone);
+        let n = cost(&read);
+        // Not kept, rather than everything else dropped for it.
+        if n <= self.limits.members && read.own_bytes() <= self.limits.bytes {
+            while s.members + n > self.limits.members {
+                let Some(oldest) = s.list_order.values().next().cloned() else { break };
+                s.drop_list(&oldest, &mut gone);
+            }
+            s.tick += 1;
+            s.members += n;
+            s.held.hold(Obj::List(read.clone()));
+            s.list_order.insert(s.tick, id.clone());
+            s.lists.insert(id, Kept { read: read.clone(), at: read.seq(), used: s.tick });
+            s.shrink(&self.limits, &mut gone);
+        }
+        drop(guard);
+        drop(gone);
+        read
+    }
+
+    /// Drops the kept lists (`computed`: those over computed functions only), and refuses those of the requests running.
+    pub(crate) fn clear_lists(&self, computed: bool) {
+        let mut gone = Vec::new();
+        let mut s = self.lock();
+        s.lists_cleared += 1;
+        let ids: Vec<String> =
+            s.lists.iter().filter(|(_, k)| k.read.computed || !computed).map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            s.drop_list(&id, &mut gone);
+        }
+        drop(s);
+        drop(gone);
+    }
+
+    /// The copy to use of `read`, a slice over a computed function: the one the held answers share when it is the same
+    /// reading (the same answers of the same members), else `read`.
+    pub(crate) fn share(&self, read: Arc<SliceRead>) -> Arc<SliceRead> {
+        let held = self.lock().held.computed(&read.entry);
+        match held {
+            Some(h)
+                if h.member_ans.len() == read.member_ans.len()
+                    && h.member_ans.iter().zip(&read.member_ans).all(|(a, b)| Arc::ptr_eq(a, b)) =>
+            {
+                h
+            }
+            _ => read,
         }
     }
 }
 
+/// The answer of `list` holding at `asof`.
+fn holding(list: &[Arc<Ans>], asof: &str) -> Option<Arc<Ans>> {
+    list.iter().find(|a| a.lo.as_str() <= asof && a.hi.as_deref().is_none_or(|h| asof < h)).cloned()
+}
+
 impl State {
-    fn insert(&mut self, e: Entry, capacity: usize) {
-        let held = match &e {
-            Entry::Value(a) => self
-                .entries
-                .get(&a.id)
-                .is_some_and(|list| list.iter().any(|x| x.hash == a.hash && x.lo == a.lo && x.hi == a.hi)),
-            Entry::Fault(f) => self
-                .faults
-                .get(&f.id)
-                .is_some_and(|list| list.iter().any(|x| x.fault == f.fault && x.lo == f.lo && x.hi == f.hi)),
+    /// The estimate of what is kept: the answers and lists, each once, and the index.
+    fn bytes(&self) -> usize {
+        self.held.bytes()
+            + self.nodes.len() * NODE_BYTES
+            + (self.edges + self.pattern_edges + self.function_edges) * EDGE_BYTES
+            + self.pattern_count * PATTERN_BYTES
+            + self.functions.len() * NODE_BYTES
+    }
+
+    /// The key of `id`, its node made if there is none.
+    fn node(&mut self, id: &str) -> Id {
+        if let Some((k, _)) = self.nodes.get_key_value(id) {
+            return k.clone();
+        }
+        let k = Id::from(id);
+        self.nodes.insert(k.clone(), Node::default());
+        k
+    }
+
+    /// `to`'s answers read `from`.
+    fn edge(&mut self, from: &str, to: &Id) {
+        let from = self.node(from);
+        if self.nodes.get_mut(&from).is_some_and(|n| n.readers.insert(to.clone())) {
+            self.edges += 1;
+            if let Some(n) = self.nodes.get_mut(to) {
+                n.reads.push(from);
+            }
+        }
+    }
+
+    /// The cell was used now.
+    fn touch(&mut self, id: &str) {
+        let Some((key, _)) = self.nodes.get_key_value(id) else { return };
+        let key = key.clone();
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(n) = self.nodes.get_mut(id) {
+            self.order.remove(&n.used);
+            n.used = tick;
+            self.order.insert(tick, key);
+        }
+    }
+
+    /// The memo no longer holds `list`: each goes to `gone`, freed after the lock.
+    fn let_go(&mut self, list: impl Iterator<Item = Obj>, gone: &mut Vec<Obj>) {
+        for o in list {
+            self.held.release(o.clone());
+            gone.push(o);
+        }
+    }
+
+    fn insert(&mut self, e: &Entry, gone: &mut Vec<Obj>) {
+        let id = self.node(e.id());
+        let Some(n) = self.nodes.get_mut(&id) else { return };
+        let held = match e {
+            Entry::Value(a) => n.live.iter().any(|x| x.hash == a.hash && x.lo == a.lo && x.hi == a.hi),
+            Entry::Fault(f) => n.faults.iter().any(|x| x.fault == f.fault && x.lo == f.lo && x.hi == f.hi),
         };
         if held {
+            self.touch(&id);
             return;
         }
-        if let Entry::Value(a) = &e {
-            if let Some(old) = self.stale.remove(&a.id) {
-                self.stale_count -= old.len();
-            }
-        }
-        if self.count + self.stale_count >= capacity {
-            self.entries.clear();
-            self.faults.clear();
-            self.readers.clear();
-            self.stale.clear();
-            self.patterns.clear();
-            self.pattern_count = 0;
-            self.count = 0;
-            self.stale_count = 0;
-            self.edges = 0;
-        }
-        let id = e.id().to_string();
-        for d in e.deps() {
-            if self.readers.entry(d.clone()).or_default().insert(id.clone()) {
-                self.edges += 1;
-            }
-        }
-        for p in e.patterns() {
-            let by_id = self.patterns.entry(p.fn_hash().to_string()).or_default();
-            if !by_id.contains_key(p.id()) {
-                self.pattern_count += 1;
-            }
-            by_id.entry(p.id().to_string()).or_insert_with(|| (p.clone(), HashSet::new())).1.insert(id.clone());
-        }
+        let stale = match e {
+            Entry::Value(_) => std::mem::take(&mut n.stale),
+            Entry::Fault(_) => Vec::new(),
+        };
         match e {
-            Entry::Value(a) => self.entries.entry(a.id.clone()).or_default().push(a),
-            Entry::Fault(f) => self.faults.entry(f.id.clone()).or_default().push(f),
+            Entry::Value(a) => n.live.push(a.clone()),
+            Entry::Fault(f) => n.faults.push(f.clone()),
         }
         self.count += 1;
+        self.stale_count -= stale.len();
+        self.held.hold(e.obj());
+        self.let_go(stale.into_iter().map(Obj::Ans), gone);
+        self.touch(&id);
+        for u in e.inputs() {
+            match u {
+                Use::Cell { id: d, .. } => self.edge(d, &id),
+                // A kept list: by the functions it rests on.
+                Use::Slice(l) if l.fns().is_some() => {
+                    for f in l.fns().into_iter().flatten() {
+                        let f = match self.functions.get_key_value(f.as_str()) {
+                            Some((k, _)) => k.clone(),
+                            None => Id::from(f.as_str()),
+                        };
+                        if self.functions.entry(f.clone()).or_default().insert(id.clone()) {
+                            self.function_edges += 1;
+                            if let Some(n) = self.nodes.get_mut(&id) {
+                                n.fns.push(f);
+                            }
+                        }
+                    }
+                }
+                // One place for the list, read by its readers: its members' edges are made once.
+                Use::Slice(l) if l.computed => {
+                    let list = self.node(&l.entry);
+                    if self.nodes.get(&list).is_some_and(|n| n.reads.is_empty()) {
+                        for m in &l.members {
+                            self.edge(&m.id, &list);
+                        }
+                    }
+                    self.edge(&l.entry, &id);
+                }
+                Use::Slice(l) => {
+                    let p = &l.slice;
+                    let by_id = self.patterns.entry(p.fn_hash().to_string()).or_default();
+                    let mut made = false;
+                    let (_, readers) = by_id.entry(p.id().to_string()).or_insert_with(|| {
+                        made = true;
+                        (p.clone(), HashSet::new())
+                    });
+                    self.pattern_count += usize::from(made);
+                    if readers.insert(id.clone()) {
+                        self.pattern_edges += 1;
+                        if let Some(n) = self.nodes.get_mut(&id) {
+                            n.patterns.push(p.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if let Entry::Fault(f) = e {
+            for d in &f.faulted {
+                self.edge(d, &id);
+            }
+        }
+    }
+
+    /// Takes the cell `start` out of what it reads, and with it every cell with no answer that only it read; a node left
+    /// with nothing goes. While evaluations run, each that read something is marked dirty: an answer made from it can
+    /// no longer be reached through it.
+    fn unindex(&mut self, start: Id) {
+        let track = !self.active.is_empty();
+        let mut work = vec![start];
+        while let Some(id) = work.pop() {
+            let Some(n) = self.nodes.get_mut(&id) else { continue };
+            let reads = std::mem::take(&mut n.reads);
+            let patterns = std::mem::take(&mut n.patterns);
+            let fns = std::mem::take(&mut n.fns);
+            if n.live.is_empty() && n.faults.is_empty() && n.stale.is_empty() {
+                self.order.remove(&n.used);
+                n.used = 0;
+                if n.readers.is_empty() {
+                    self.nodes.remove(&id);
+                }
+            }
+            if track && !(reads.is_empty() && patterns.is_empty() && fns.is_empty()) {
+                self.dirty.insert(id.to_string(), self.rev);
+            }
+            for d in reads {
+                let Some(n) = self.nodes.get_mut(&d) else { continue };
+                if n.readers.remove(&id) {
+                    self.edges -= 1;
+                }
+                if n.readers.is_empty() && !n.answers() {
+                    work.push(d);
+                }
+            }
+            for f in fns {
+                let Some(readers) = self.functions.get_mut(&f) else { continue };
+                if readers.remove(&id) {
+                    self.function_edges -= 1;
+                }
+                if readers.is_empty() {
+                    self.functions.remove(&f);
+                }
+            }
+            for p in patterns {
+                let Some(by_id) = self.patterns.get_mut(p.fn_hash()) else { continue };
+                let Some((_, readers)) = by_id.get_mut(p.id()) else { continue };
+                if readers.remove(&id) {
+                    self.pattern_edges -= 1;
+                }
+                if readers.is_empty() {
+                    by_id.remove(p.id());
+                    self.pattern_count -= 1;
+                    if by_id.is_empty() {
+                        self.patterns.remove(p.fn_hash());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drops the answers of the cell `id`; its place in the index stays while other cells read it.
+    fn drop_answers(&mut self, id: Id, gone: &mut Vec<Obj>) {
+        let Some(n) = self.nodes.get_mut(&id) else { return };
+        let live = std::mem::take(&mut n.live);
+        let faults = std::mem::take(&mut n.faults);
+        let stale = std::mem::take(&mut n.stale);
+        self.order.remove(&n.used);
+        n.used = 0;
+        let unread = n.readers.is_empty();
+        self.count -= live.len() + faults.len();
+        self.stale_count -= stale.len();
+        self.let_go(live.into_iter().chain(stale).map(Obj::Ans).chain(faults.into_iter().map(Obj::Fault)), gone);
+        if unread {
+            self.unindex(id);
+        }
+    }
+
+    fn drop_list(&mut self, id: &str, gone: &mut Vec<Obj>) {
+        let Some(k) = self.lists.remove(id) else { return };
+        self.list_order.remove(&k.used);
+        self.members -= cost(&k.read);
+        self.let_go(std::iter::once(Obj::List(k.read)), gone);
+    }
+
+    /// Drops what was used least recently until what is kept is within the limits.
+    fn shrink(&mut self, limits: &Limits, gone: &mut Vec<Obj>) {
+        // Above every evaluation running: see [`State::unindex`].
+        self.rev += 1;
+        loop {
+            let over_bytes = self.bytes() > limits.bytes;
+            if !over_bytes && self.count + self.stale_count <= limits.entries {
+                return;
+            }
+            let answer = self.order.first_key_value().map(|(t, id)| (*t, id.clone()));
+            let list = self.list_order.first_key_value().map(|(t, id)| (*t, id.clone()));
+            match (answer, list) {
+                (Some((a, _)), Some((l, id))) if over_bytes && l < a => self.drop_list(&id, gone),
+                (Some((_, id)), _) => self.drop_answers(id, gone),
+                (None, Some((_, id))) if over_bytes => self.drop_list(&id, gone),
+                _ => return,
+            }
+        }
     }
 
     fn finish(&mut self, start: u64) {

@@ -25,8 +25,9 @@ use crate::check::{check_args, valid_args};
 use crate::engine::{Engine, ManifestPolicy, STORED};
 use crate::error::{EngineError, EvalError, StoreError};
 use crate::memo::Entry;
-use crate::runtime::{Budget, FnBinding, Input, Inputs, Member, SlicePattern};
+use crate::runtime::{Budget, FnBinding, Input, Inputs, Member, Pattern, SlicePattern};
 use crate::sign::receipt_json;
+use crate::size::{args as args_bytes, text};
 use crate::slice::{cells_slice, extent_cells, spec_of, versions_slice, Spec};
 use crate::whatif::{scoped_hash, Scope};
 
@@ -113,13 +114,14 @@ pub(crate) enum Use {
 }
 
 /// The ids of the cells read whose changes reach an answer through the dependents index:
-/// single cells and the members of slices over computed functions. (A slice over a stored
+/// single cells and the members of slices over computed functions (one with [`Stands`] is followed by the
+/// stored functions it rests on instead: [`Entry::fns`](crate::memo::Entry::fns)). (A slice over a stored
 /// function is matched by its pattern instead: [`input_patterns`].)
 fn input_deps(inputs: &[Use]) -> impl Iterator<Item = &String> {
     inputs.iter().flat_map(|u| -> Box<dyn Iterator<Item = &String> + '_> {
         match u {
             Use::Cell { id, .. } => Box::new(std::iter::once(id)),
-            Use::Slice(s) if s.computed => Box::new(s.members.iter().map(|m| &m.id)),
+            Use::Slice(s) if s.computed && s.stands.is_none() => Box::new(s.members.iter().map(|m| &m.id)),
             Use::Slice(_) => Box::new(std::iter::empty()),
         }
     })
@@ -200,6 +202,8 @@ pub(crate) struct SliceRead {
     licences: OnceLock<Vec<String>>,
     /// The withdrawal that left a member out, as (tx, asof) (SPEC 8.2), when there is one.
     withdrawn: Option<(String, String)>,
+    /// What a kept list over a computed function stands by; none when it is not kept.
+    pub(crate) stands: Option<Stands>,
     /// Whether this engine has written the slice's member-set row and manifest (set once they are committed).
     recorded: AtomicBool,
     /// The as-of the read was made at (the member-set row's `asof`).
@@ -212,7 +216,7 @@ pub(crate) struct SliceRead {
     /// The members in key order (ascending tx for a version slice).
     pub(crate) members: Vec<MemberRec>,
     /// The members' answers, for a slice over a computed function.
-    member_ans: Vec<Arc<Ans>>,
+    pub(crate) member_ans: Vec<Arc<Ans>>,
     /// Where the read holds from (the latest member asof, and `to`), and until.
     lo: Option<String>,
     hi: Option<String>,
@@ -221,10 +225,42 @@ pub(crate) struct SliceRead {
     memo: bool,
 }
 
+/// What a list over a computed function rests on, all its members together: while none of it moved, the list is the
+/// slice at its asof and later, and its members need not be asked one by one.
+#[derive(Debug)]
+pub(crate) struct Stands {
+    /// The stored functions read, and the hosts whose key documents count (the functions' publishers too).
+    lineage: datumesh_store::Lineage,
+    lin: Lin,
+    names: Arc<Names>,
+    /// The order number the reading began at: every version at or below it was seen.
+    pub(crate) born: i64,
+}
+
 impl SliceRead {
-    /// An estimate of the bytes it takes, divided among those that hold it.
-    pub(crate) fn shared_bytes(self: &Arc<Self>) -> usize {
-        (self.entry.len() + self.manifest.len() + self.members.len() * 400 + 200) / Arc::strong_count(self).max(1)
+    /// The stored functions a list over a computed function rests on, when they are what follows it: a version stored
+    /// of any of them, and the list no longer stands ([`Req::list_stands`]).
+    pub(crate) fn fns(&self) -> Option<&BTreeSet<String>> {
+        self.stands.as_ref().map(|s| &s.lin.fns)
+    }
+
+    /// The order number the reading stands at.
+    pub(crate) fn seq(&self) -> i64 {
+        self.stands.as_ref().map_or(self.seen_seq, |s| s.born)
+    }
+
+    /// An estimate of the bytes it takes, its members' answers left out (a slice over a computed function shares them).
+    pub(crate) fn own_bytes(&self) -> usize {
+        // A hash in the manifest object: the string and its text.
+        const HASH: usize = 104;
+        std::mem::size_of::<SliceRead>()
+            + text(self.entry.len())
+            + text(self.fn_name.len())
+            + self.manifest.len()
+            + self.slice.canonical().len() * 3
+            + self.set.as_ref().map_or(0, |m| m.members().len() * HASH)
+            + self.member_ans.len() * std::mem::size_of::<Arc<Ans>>()
+            + self.members.iter().map(MemberRec::bytes).sum::<usize>()
     }
 }
 
@@ -244,6 +280,16 @@ pub(crate) struct MemberRec {
 }
 
 impl MemberRec {
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<MemberRec>()
+            + [self.id.len(), self.hash.len(), self.value.lexical().len(), self.tx.len(), self.asof.len()]
+                .into_iter()
+                .map(text)
+                .sum::<usize>()
+            + text(self.recorded.len())
+            + args_bytes(&self.args)
+    }
+
     fn input(&self) -> Input {
         Input::new(self.value.clone(), self.hash.clone(), self.tx.clone(), self.asof.clone())
     }
@@ -400,6 +446,10 @@ pub(crate) struct Req<'e> {
     /// The order number horizon of the store, taken once for the request (see [`Frame::seq0`]): taken
     /// before any frame reads, it is at or below every frame's reads, so a check against it is conservative.
     horizon: Option<Option<i64>>,
+    /// Whether the horizon was taken before the request had any answer: a list may stand by it.
+    horizon_first: bool,
+    /// The lists over computed functions to keep once the request has stored what it made, with the count of clears.
+    to_keep: Vec<(u64, Arc<SliceRead>)>,
     /// The order number through which the memo knew every stored version when the request began
     /// ([`Engine::memo_known_through`]); the request's horizon is never above it. Since 0.8.1.
     through: Option<i64>,
@@ -503,6 +553,8 @@ impl<'e> Req<'e> {
             closures: HashMap::new(),
             current: false,
             horizon: None,
+            horizon_first: false,
+            to_keep: Vec::new(),
             through: eng.memo_through(),
             from_memo: HashSet::new(),
             companions: Vec::new(),
@@ -1005,6 +1057,7 @@ impl<'e> Req<'e> {
     /// input it rested on, names resolving the same), from memory: no store query unless an
     /// input needs one. Differing: the store's version is looked at as usual.
     fn recheck_frame(&mut self, f: &mut Frame) -> Result<Step, EngineError> {
+        self.early_horizon()?;
         let State::Recheck { ans, idx, read, names } = &mut f.state else { return Ok(Step::Again) };
         let ans = ans.clone();
         let asof = f.asof.clone();
@@ -1152,6 +1205,15 @@ impl<'e> Req<'e> {
         Ok(Step::Again)
     }
 
+    /// Takes the horizon before a check of inputs that may lead to an evaluation, so that the lists read can be kept
+    /// (see [`Req::stands`]).
+    fn early_horizon(&mut self) -> Result<(), EngineError> {
+        if self.scope.is_none() && self.through.is_some() && self.eng.memo.keeps_lists() {
+            self.horizon()?;
+        }
+        Ok(())
+    }
+
     /// The order number horizon of the store (see [`Frame::seq0`]); none when the store has no
     /// horizon (a store before 0.7.4).
     fn horizon(&mut self) -> Result<Option<i64>, EngineError> {
@@ -1166,6 +1228,7 @@ impl<'e> Req<'e> {
             Err(e) => return Err(StoreError::new("seq_horizon", e).into()),
         };
         self.horizon = Some(h);
+        self.horizon_first = self.done.values().all(HashMap::is_empty);
         Ok(h)
     }
 
@@ -1394,6 +1457,7 @@ impl<'e> Req<'e> {
     /// cutoff), and each slice entry the same members hash or the same members' values. An
     /// input not answered yet is pushed first.
     fn validate_frame(&mut self, f: &mut Frame) -> Result<Step, EngineError> {
+        self.early_horizon()?;
         let State::Validate { cand, idx, read, names } = &mut f.state else { return Ok(Step::Again) };
         let cand = cand.clone();
         let asof = f.asof.clone();
@@ -1601,6 +1665,7 @@ impl<'e> Req<'e> {
             seen_seq: row.seen_seq,
             licences: OnceLock::from(row.licences.clone()),
             withdrawn: None,
+            stands: None,
             recorded: AtomicBool::new(false),
             asof: row.asof.clone(),
             fn_name: name.clone(),
@@ -1673,8 +1738,23 @@ impl<'e> Req<'e> {
         let mut withdrawn_at: Option<(String, String)> = None;
         // The read is kept for later requests, unless the lists were cleared since (the count of clears).
         let mut keep: Option<u64> = None;
+        let mut stands: Option<Stands> = None;
         match (&spec, computed) {
             (Spec::Cells { pattern }, true) => {
+                // Kept only for an engine told what its memo knows (`memo_known_through`): otherwise a member from the
+                // memo may be older than the horizon the list would stand by.
+                let mut cleared = None;
+                if self.scope.is_none() && self.through.is_some() && self.eng.memo.keeps_lists() {
+                    self.horizon().map_err(eng_eval)?;
+                    let (count, found) = self.eng.memo.list(slice.id());
+                    cleared = Some(count);
+                    if let Some((s, _)) = found.filter(|(s, _)| s.asof.as_str() <= asof) {
+                        if self.list_stands(&s, asof)? {
+                            self.slices.insert(key, s.clone());
+                            return Ok(SliceOutcome::Ready(s));
+                        }
+                    }
+                }
                 let cells = extent_cells(fn_name, &fn_hash, &desc, pattern).map_err(EvalError::InvalidInput)?;
                 let mut pending = Vec::new();
                 let mut absent: Option<String> = None;
@@ -1718,6 +1798,10 @@ impl<'e> Req<'e> {
                 lo = member_ans.iter().map(|a| a.lo.clone()).max();
                 hi = member_ans.iter().filter_map(|a| a.hi.clone()).min();
                 memo = member_ans.iter().all(|a| a.memo);
+                if cleared.is_some() && hi.is_none() {
+                    stands = self.stands(fn_name, &member_ans, asof)?;
+                    keep = cleared.filter(|_| stands.is_some());
+                }
             }
             (_, true) => {
                 return Err(EvalError::InvalidInput(CoreError::new(
@@ -1737,7 +1821,7 @@ impl<'e> Req<'e> {
                     self.horizon().map_err(eng_eval)?;
                 }
                 let looked = match &spec {
-                    Spec::Cells { .. } if self.eng.kept.enabled() => Some(self.kept_slice(&slice, asof)?),
+                    Spec::Cells { .. } if self.eng.memo.keeps_lists() => Some(self.kept_slice(&slice, asof)?),
                     _ => None,
                 };
                 let (cleared, held, seq) = match looked {
@@ -1829,6 +1913,7 @@ impl<'e> Req<'e> {
             seen_seq,
             licences: OnceLock::new(),
             withdrawn: withdrawn_at,
+            stands,
             recorded: AtomicBool::new(false),
             asof: asof.to_string(),
             members,
@@ -1839,11 +1924,96 @@ impl<'e> Req<'e> {
             slice,
         });
         let s = match keep {
-            Some(cleared) => self.eng.kept.put(cleared, s),
+            // Its members may be receipts this request has not stored yet: kept once it has.
+            Some(cleared) if s.computed => {
+                self.to_keep.push((cleared, s.clone()));
+                s
+            }
+            Some(cleared) => self.eng.memo.put_list(cleared, s),
+            None if s.computed && self.scope.is_none() => self.eng.memo.share(s),
             None => s,
         };
         self.slices.insert(key, s.clone());
         Ok(SliceOutcome::Ready(s))
+    }
+
+    /// Keeps the lists over computed functions read by a request that succeeded and stored what it made.
+    pub(crate) fn keep_lists(&mut self) {
+        for (cleared, s) in std::mem::take(&mut self.to_keep) {
+            self.eng.memo.put_list(cleared, s);
+        }
+    }
+
+    /// What the list of `answers` of the function `fn_name`, read as of `asof`, stands by; `None` when it cannot be kept:
+    /// the request had answers before its horizon, a member's lineage is not known, two members read a name as different
+    /// functions, or a version already stored answers only after the asof (the list may differ with the asof alone).
+    fn stands(&mut self, fn_name: &str, answers: &[Arc<Ans>], asof: &str) -> Result<Option<Stands>, EvalError> {
+        let Some(born) = self.horizon.flatten().filter(|h| *h > 0 && self.horizon_first) else { return Ok(None) };
+        let mut lin = Some(Lin::default());
+        let mut names: Arc<Names> = answers.first().map(|a| a.names.clone()).unwrap_or_default();
+        for a in answers {
+            join_lin(&mut lin, a.lin.as_ref());
+            if Arc::ptr_eq(&names, &a.names) {
+                continue;
+            }
+            for (k, v) in a.names.iter() {
+                match names.get(k) {
+                    Some(h) if h == v => {}
+                    Some(_) => return Ok(None),
+                    None => {
+                        Arc::make_mut(&mut names).insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        let Some(lin) = lin else { return Ok(None) };
+        if names.keys().any(|(_, at)| at.is_some()) {
+            return Ok(None);
+        }
+        for f in &lin.fns {
+            let Some(((name, _), _)) = names.iter().find(|(_, h)| *h == f) else { return Ok(None) };
+            let Some(desc) = self.eng.descriptor_of(f).map_err(eng_eval)? else { return Ok(None) };
+            if desc.signature.args.is_empty() {
+                return Ok(None);
+            }
+            let open: SlicePattern = desc.signature.args.keys().map(|k| (k.clone(), Pattern::Open)).collect();
+            let all = cells_slice(name, f, &desc, &open).map_err(EvalError::InvalidInput)?;
+            if self.eng.store.slice_changed_after(&all, asof).map_err(store_err("slice_changed_after"))? {
+                return Ok(None);
+            }
+        }
+        // A key document counts for the licences of what was read and of what was computed (its declarations).
+        let mut hosts = lin.hosts.clone();
+        hosts.insert(host_of(fn_name));
+        hosts.extend(names.keys().map(|(n, _)| host_of(n)));
+        let lineage = datumesh_store::Lineage {
+            fns: lin.fns.iter().cloned().collect(),
+            names: Vec::new(),
+            name_fns: Vec::new(),
+            hosts: hosts.into_iter().collect(),
+            input_licences: Vec::new(),
+        };
+        Ok(Some(Stands { lineage, lin, names, born }))
+    }
+
+    /// Whether the kept list `s` over a computed function is still the slice as of `asof`, its own or later: its names
+    /// resolve the same, no version of a stored function it rests on was stored since it was read, and no key document
+    /// it counts on changed (one statement, [`datumesh_store::Store::high_water`]).
+    fn list_stands(&mut self, s: &Arc<SliceRead>, asof: &str) -> Result<bool, EvalError> {
+        let Some(st) = &s.stands else { return Ok(false) };
+        if !self.names_hold(&st.names, asof)? {
+            return Ok(false);
+        }
+        let hw = match self.eng.store.high_water(&st.lineage, None) {
+            Ok(hw) => hw,
+            Err(datumesh_store::Error::Unsupported(_)) => return Ok(false),
+            Err(e) => return Err(store_err("high_water")(e)),
+        };
+        if hw.fn_seq > st.born {
+            self.eng.memo.forget_list(s.slice.id(), s);
+            return Ok(false);
+        }
+        Ok(hw.host_at.as_str() <= s.asof.as_str())
     }
 
     /// The list kept of `slice` by an earlier request, when it is the slice as of `asof`: it was read as of `asof` or
@@ -1852,7 +2022,7 @@ impl<'e> Req<'e> {
     /// request, after the barrier, and a version takes its number and commits under the store's one lock: one stored
     /// since, by whomever and however early its times, has moved them.
     fn kept_slice(&self, slice: &Slice, asof: &str) -> Result<KeptSlice, EvalError> {
-        let (cleared, found) = self.eng.kept.get(slice.id());
+        let (cleared, found) = self.eng.memo.list(slice.id());
         let Some((s, at)) = found.filter(|(s, _)| s.asof.as_str() <= asof) else {
             return Ok(KeptSlice { cleared, held: None, seq: None });
         };
@@ -1860,10 +2030,10 @@ impl<'e> Req<'e> {
         if now != at {
             let seq = self.eng.store.slice_seq(slice).map_err(store_err("slice_seq"))?;
             if seq != s.seen_seq {
-                self.eng.kept.forget(slice.id(), &s);
+                self.eng.memo.forget_list(slice.id(), &s);
                 return Ok(KeptSlice { cleared, held: None, seq: Some(seq) });
             }
-            self.eng.kept.confirm(slice.id(), &s, now);
+            self.eng.memo.confirm_list(slice.id(), &s, now);
         }
         Ok(KeptSlice { cleared, held: Some(s), seq: None })
     }
@@ -1962,6 +2132,13 @@ impl<'e> Req<'e> {
                     lower(&mut hi, &s.hi);
                     memo &= s.memo;
                     extra.entry((s.fn_name.clone(), None)).or_insert_with(|| s.fn_hash.clone());
+                    if let Some(st) = &s.stands {
+                        // What its members rest on, together.
+                        add(&mut names, &st.names);
+                        join_lin(&mut lin, Some(&st.lin));
+                        inputs.push(Use::Slice(s.clone()));
+                        continue;
+                    }
                     for a in &s.member_ans {
                         add(&mut names, &a.names);
                     }
@@ -2600,6 +2777,7 @@ impl<'e> Req<'e> {
                 "an input read from the memo was replaced in the store: nothing it reached is stored; memo cleared");
             self.backfill.clear();
             self.eng.memo.clear();
+            self.eng.memo.clear_lists(true);
         }
         Ok(())
     }

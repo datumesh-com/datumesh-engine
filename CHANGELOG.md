@@ -10,11 +10,25 @@ Speed: many computed cells over one stored list. No answer, receipt or error cha
   answers that read it, and used while the store says that no version of the slice was stored since (one probe of the
   function's sequence number; the slice's when that moved). `EngineBuilder::kept_lists(members)` sets how much is kept
   (default 250,000 members in all, about 1 kB each, the least recently used list dropped first; 0 keeps nothing).
-  `clear_memo` drops the lists too, and `memo_stats` counts their bytes.
+  `clear_memo` leaves the lists, as each is checked against the store at every use; `clear_kept` drops them.
+- **So is a list over a computed function**, for an engine told what its memo knows (`memo_known_through`, as local and
+  the mesh do): the list is used, with no question for each member, while no version of a stored function it rests on
+  was stored since, its names resolve the same and no key document it counts on changed (one statement). A memoised
+  answer over such a list is dropped by any new version of those functions.
 - **A list's record is written once.** The member-set row and the manifest of a kept list are not written again by the
   engine that has written them.
 - **A list's licences are found once** and kept with it, instead of from every member's receipt several times for each
   cell. What they allow is judged by each request.
+- **What is kept has a limit in bytes.** A long process asked thousands of different questions kept growing: the memo's
+  limit was a million answers, and an answer over a list holds the list. `EngineBuilder::kept_bytes(bytes)` (default
+  256 MB, `usize::MAX` for none) limits the answers, the lists and the index together, by an estimate that counts each
+  shared thing once (`MemoStats::bytes`; `approx_bytes` is the same number). The least recently used go first; the
+  memo's limit in entries now drops them so too, instead of starting afresh. Two answers that read the same list over a
+  computed function share it, and its members are indexed once. The parsed receipts cached take at most a quarter of
+  the limit more.
+- **Fixed: an answer kept past a full memo.** A memo that filled up while a request's answers were put in started
+  afresh and then kept the later answers without the way to them from their inputs, so a later change of a stored cell
+  did not reach them.
 - **Fixed: a stale total with a reader and a writer at once.** A list read while an older answer was rechecked was used
   by the evaluation that followed, whose born order number was taken after it: a member stored in between was hidden
   from the result's lineage check, and the old value was answered until the list changed again. The order number is now

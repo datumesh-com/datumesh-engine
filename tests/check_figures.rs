@@ -40,6 +40,7 @@ const FAULTY: &str = "calc.example.net/faulty";
 const SAFE: &str = "calc.example.net/safe";
 const ABOVE: &str = "calc.example.net/above";
 const ABOVE2: &str = "calc.example.net/above2";
+const ABOVE3: &str = "calc.example.net/above3";
 const OWN: &str = "calc.example.net/own";
 const HEAVY: &str = "calc.example.net/heavy";
 const ONE: &str = r#"{"type":"number","unit":"1","valid":false}"#;
@@ -92,6 +93,7 @@ fn world() -> World {
     });
     w.native_fn(ABOVE, &[SAFE], &[], |_, i, _| i.read(SAFE, &args(&[])));
     w.native_fn(ABOVE2, &[ABOVE], &[], |_, i, _| i.read(ABOVE, &args(&[])));
+    w.native_fn(ABOVE3, &[ABOVE2], &[], |_, i, _| i.read(ABOVE2, &args(&[])));
     // a function that reads its own as-of, and a heavy one
     let h = w.native_fn(OWN, &[SB], &[], |_, i, _| {
         let v = i.read(SB, &args(&[("kb", num("1"))]))?;
@@ -524,14 +526,17 @@ fn plant(
 }
 
 /// q over p over d = otherwise(e, b); e faults while sa = 0. a bad (0), b 10: d, p, q are 10; then a good (1): they must be 5. The store state of
-/// the fault written by hand: the checks of p and q name only b (e faulted when p was made, and a fault leaves no trace), and their marks are
-/// good. `get` of q is 10, wrong; the call names q, and p, and `lowest` of q is the lowest of them that differs (p), found although e faulted
-/// when p was made. d, asked directly, is right.
+/// the fault written by hand: the checks of p and q name only b (e faulted when p was made, and a fault leaves no trace), their marks are good.
+/// What the real programs did (0.7.1 and the second build): d and p asked directly are RIGHT (p's held version is trusted only if its input d
+/// is held too, and a figure that caught a fault is never held, so p is worked out again); only q stays wrong (its input p is held with a
+/// check that looks good). So the call names q (today 10, anew 5) and not p or d, and `lowest` of q is None: nothing below q is served wrong,
+/// the fault is in q's own held version. To keep "the lowest is not the top one" for this kind of fault, r above q is planted the same way:
+/// r differs and `r.lowest` is q.
 #[test]
 fn c10_a_fault_two_levels_above_an_otherwise_is_named_with_the_lowest_that_differs() {
     let w = world();
     put(&w, SA, "ka", "0", &t(10, 1));
-    let hb = put(&w, SB, "kb", "10", &t(10, 2));
+    put(&w, SB, "kb", "10", &t(10, 2));
     let d = fig(&w, SAFE, None);
     assert_eq!(value_of(&w, &d), "10", "setup: d, made while e faulted");
     let rd = datumesh_core::Receipt::from_json(
@@ -562,20 +567,23 @@ fn c10_a_fault_two_levels_above_an_otherwise_is_named_with_the_lowest_that_diffe
         hosts: vec![RATES.to_string()],
         input_licences: vec!["CC-BY-4.0".to_string()],
     };
-    let _ = hb;
-    let (p, q) = (fig(&w, ABOVE, None), fig(&w, ABOVE2, None));
+    let (p, q, r) = (fig(&w, ABOVE, None), fig(&w, ABOVE2, None), fig(&w, ABOVE3, None));
     let hp = plant(&w, &p, "10", vec![rd.hash().to_string()], &rd, &b_only);
-    plant(&w, &q, "10", vec![hp], &rd, &b_only);
+    let hq = plant(&w, &q, "10", vec![hp], &rd, &b_only);
+    plant(&w, &r, "10", vec![hq], &rd, &b_only);
     assert_eq!(value_of(&w, &q), "10", "setup: with a good mark get of q is wrong");
-    assert_eq!(value_of(&w, &d), "5", "and d, asked directly, is right");
-    let figs = w.engine().check_figures(&[q.clone(), p.clone(), d.clone()], None).unwrap();
-    assert!(figs[0].differs(), "q is named: {:?}", figs[0]);
-    assert_eq!((text(&figs[0].today), text(&figs[0].anew)), ("10".to_string(), "5".to_string()));
-    assert!(figs[1].differs(), "p is named: {:?}", figs[1]);
-    assert!(!figs[2].differs(), "d is not: {:?}", figs[2]);
-    assert_eq!(
-        figs[0].lowest.as_ref().map(|l| l.cell.clone()),
-        Some(p),
-        "`lowest` of q is the lowest of them that differs"
-    );
+    let figs = w.engine().check_figures(&[r.clone(), q.clone(), p.clone(), d.clone()], None).unwrap();
+    assert!(figs[0].differs(), "r is named: {:?}", figs[0]);
+    assert!(figs[1].differs(), "q is named: {:?}", figs[1]);
+    assert_eq!((text(&figs[1].today), text(&figs[1].anew)), ("10".to_string(), "5".to_string()));
+    assert!(!figs[2].differs(), "p is not: {:?}", figs[2]);
+    assert!(!figs[3].differs(), "d is not: {:?}", figs[3]);
+    assert!(figs[1].lowest.is_none(), "nothing below q is served wrong: {:?}", figs[1].lowest);
+    assert_eq!(figs[0].lowest.as_ref().map(|l| l.cell.clone()), Some(q.clone()), "`lowest` of r is q");
+    // The story's end. These two WRITE (p is worked out again and its new version is stored), so they come after the call, which writes
+    // nothing: p, asked directly, is right (its input d is not held), and so is d.
+    assert_eq!(value_of(&w, &p), "5", "p, asked directly, is right: its input d is not held");
+    assert_eq!(value_of(&w, &d), "5", "and so is d");
+    // By the engine's author's reading, not asserted: q asked directly is now 5, since p was asked.
+    eprintln!("check_figures: c10: q asked directly after p: {}", value_of(&w, &q));
 }

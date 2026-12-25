@@ -61,8 +61,8 @@ fn engine(w: &World, memo0: bool) -> std::sync::Arc<datumesh_engine::Engine> {
 }
 
 /// 1. s = 3 now; 888 recorded now but answering from after the clock. Read with no as-of; move the clock past; read again.
-/// Each second read is a world of its own and asks ONE level only (the first question of its engine), so that a level
-/// worked out again on the way cannot hide a stale one above it.
+///    Each second read is a world of its own and asks ONE level only (the first question of its engine), so that a level
+///    worked out again on the way cannot hide a stale one above it.
 fn signed_ahead(wrong: &mut Vec<String>, memo0: bool, same_engine: bool, first: &str, second: (&str, &str)) {
     let w = world();
     let s = w.cell(S, &[]);
@@ -85,7 +85,7 @@ fn signed_ahead(wrong: &mut Vec<String>, memo0: bool, same_engine: bool, first: 
 }
 
 /// 2. s = 3 at T1, corrected to 888 at T2: a fresh engine reads one level at an as-of between, another (in the same
-/// world, as the first question of that engine) the same level with no as-of.
+///    world, as the first question of that engine) the same level with no as-of.
 fn read_in_the_past(wrong: &mut Vec<String>, memo0: bool, level: (&str, &str)) {
     let w = world();
     let s = w.cell(S, &[]);

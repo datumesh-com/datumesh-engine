@@ -342,12 +342,21 @@ fn a5_a_sum_over_50_computed_members_in_three_questions() {
 
 // ---------------------------------------------------------------------------------------------------------------------------- B
 
+fn day_of(c: &Cell) -> i64 {
+    int(c.args["day"].scalar().unwrap()) as i64
+}
+
+fn prev(c: &Cell) -> datumesh_core::Args {
+    args(&[("day", num(&(day_of(c) - 1).to_string()))])
+}
+
+fn own(c: &Cell) -> datumesh_core::Args {
+    args(&[("day", num(&day_of(c).to_string()))])
+}
+
 fn balance_world() -> World {
     let mut w = World::new();
     w.stored_fn(ROWS, &[("day", number_arg())]);
-    let day = |c: &Cell| int(c.args["day"].scalar().unwrap()) as i64;
-    let prev = |c: &Cell| args(&[("day", num(&(day(c) - 1).to_string()))]);
-    let own = |c: &Cell| args(&[("day", num(&day(c).to_string()))]);
     // movement(day): the day's rows, 30 steps charged AFTER reading them: a figure of its own that completes by itself.
     w.native_fn(MOVEMENT, &[ROWS], &[("day", number_arg())], move |c, i, b| {
         let v = i.read(ROWS, &own(c))?;
@@ -357,19 +366,19 @@ fn balance_world() -> World {
     // balance(day): 8 steps, THEN waits for the day before; the rows are charged in the movements.
     w.native_fn(BALANCE, &[BALANCE, MOVEMENT], &[("day", number_arg())], move |c, i, b| {
         b.charge(8)?;
-        let before = if day(c) == 1 { num("0") } else { i.read(BALANCE, &prev(c))? };
+        let before = if day_of(c) == 1 { num("0") } else { i.read(BALANCE, &prev(c))? };
         Ok(add(&before, &i.read(MOVEMENT, &own(c))?))
     });
     // The day's rows summed INSIDE the balance, 32 steps: after the read of the day before (works), or before it (the bad case).
     w.native_fn(BAL_AFTER, &[BAL_AFTER, ROWS], &[("day", number_arg())], move |c, i, b| {
-        let before = if day(c) == 1 { num("0") } else { i.read(BAL_AFTER, &prev(c))? };
+        let before = if day_of(c) == 1 { num("0") } else { i.read(BAL_AFTER, &prev(c))? };
         let v = i.read(ROWS, &own(c))?;
         b.charge(32)?;
         Ok(add(&before, &add(&v, &v)))
     });
     w.native_fn(BAL_BEFORE, &[BAL_BEFORE, ROWS], &[("day", number_arg())], move |c, i, b| {
         b.charge(40)?;
-        let before = if day(c) == 1 { num("0") } else { i.read(BAL_BEFORE, &prev(c))? };
+        let before = if day_of(c) == 1 { num("0") } else { i.read(BAL_BEFORE, &prev(c))? };
         let v = i.read(ROWS, &own(c))?;
         Ok(add(&before, &add(&v, &v)))
     });

@@ -290,3 +290,7 @@ required-features = ["native-test"]
 [[test]]
 name = "receipts_parsed_once"
 required-features = ["native-test"]
+
+[[test]]
+name = "keep_at_limit_held"
+required-features = ["native-test"]

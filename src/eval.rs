@@ -1344,8 +1344,8 @@ impl<'e> Req<'e> {
         };
         // The current high-water is read from the function table; an instant reads the versions it saw.
         let current = moved && self.current;
-        // The names by what they resolve to, not by when they were bound: a binding's time is taken before its
-        // transaction commits, so one the computation could not see may carry an earlier time than the check.
+        // The names by what they resolve to, not by when they were bound: a store without a recording clock records a
+        // binding at its own time, so a definition of the past stored after the check carries an earlier time.
         let (hw, names) = match self.eng.store.standing(&row.lineage, asof, current) {
             Ok(standing) => standing,
             Err(datumesh_store::Error::Unsupported(_)) => return Ok(false),

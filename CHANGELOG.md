@@ -26,10 +26,11 @@ Speed: many computed cells over one stored list. No answer, receipt or error cha
   memo's limit in entries now drops them so too, instead of starting afresh. Two answers that read the same list over a
   computed function share it, and its members are indexed once. The parsed receipts cached take at most a quarter of
   the limit more.
-- **Fixed: a new definition missed while it was being bound.** A held computed version compared the time of its names'
-  last binding with its own check. A binding takes its time before its transaction commits: a computation in between did
-  not see it, stored its check with a later time, and the old definition's figure stayed. The names are now judged by
-  the function each resolves to, in the same statement (requires datumesh-store 0.8.3).
+- **Fixed: a definition that arrived late was missed.** A held computed version compared the time its names' last binding
+  was recorded with its own check. In a store without a recording clock that time is the binding's own: a definition
+  another host had bound at 09:55, stored here after a figure was worked out at 10:00, looked already seen, and the old
+  definition's figure stayed. The names are now judged by the function each resolves to, in the same statement
+  (requires datumesh-store 0.8.3).
 - **Fixed: a version signed ahead was missed two steps up.** A stored computed version is trusted by its lineage check
   while nothing was stored since. A version stored before it whose receipt answers only later (an as-of after its
   recording) moves nothing when its time comes, and a figure two or more computed steps above it kept the old value. No

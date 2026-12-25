@@ -19,7 +19,7 @@
 mod common;
 
 use common::*;
-use datumesh_engine::{Engine, EngineError};
+use datumesh_engine::{Clock, Engine, EngineError};
 
 const LEAF: &str = "rates.example.org/leaf";
 const A: &str = "calc.example.net/fa";
@@ -55,6 +55,23 @@ fn declaring(fns: &[&str], licences: &[&str]) -> String {
 
 fn unrelated() -> String {
     declaring(&["calc.example.net/unused"], &[R1])
+}
+
+/// One minute on from the world's clock (the instants of these tests are all in 2026-01-01T00:00 to 00:59).
+fn tick(w: &World) -> String {
+    let now = w.clock.now();
+    let minute: u32 = now[14..16].parse().unwrap();
+    format!("{}{:02}{}", &now[..14], minute + 1, &now[16..])
+}
+
+/// A key document recorded AFTER the figures are held, as mesh and local record one: at their clock's now (`World::declare` records in
+/// 2021, always before the checks, so it would never be seen as recorded since a check). The clock moves a minute on, the document is
+/// recorded at that instant, and the clock moves on again before the reads.
+fn record(w: &World, host: &str, declarations: &str) {
+    let at = tick(w);
+    w.clock.set(&at);
+    w.store.put_namespace(host, &key_doc_with(host, &key_for(host), declarations), &at).unwrap();
+    w.clock.set(&tick(w));
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -130,20 +147,20 @@ fn a_held_figure_answers_as_a_new_engine_on_an_empty_store_does() {
         let memo0 = matches!(kind, Kind::LongLivedMemo0);
         // Withdrawn: no declaration for any of them.
         let (w, e) = held(memo0, "withdrawn");
-        w.declare(CALC, &unrelated());
+        record(&w, CALC, &unrelated());
         same_as_the_empty_store(&format!("withdrawn, {kind:?}"), &unrelated(), &after(&w, &e, kind), &mut wrong);
         // Healed: given again.
-        w.declare(CALC, &all);
+        record(&w, CALC, &all);
         same_as_the_empty_store(&format!("healed, {kind:?}"), &all, &after(&w, &e, kind), &mut wrong);
         // Narrowed: A's declaration goes, B's and C's stay.
         let narrowed = declaring(&[B, C], &[R1, R2]);
         let (w, e) = held(memo0, "narrowed");
-        w.declare(CALC, &narrowed);
+        record(&w, CALC, &narrowed);
         same_as_the_empty_store(&format!("narrowed (A's goes), {kind:?}"), &narrowed, &after(&w, &e, kind), &mut wrong);
         // The control: a declaration of ANOTHER licence withdrawn.
         let one = declaring(&[A, B, C], &[R1]);
         let (w, e) = held(memo0, "another licence");
-        w.declare(CALC, &one);
+        record(&w, CALC, &one);
         same_as_the_empty_store(
             &format!("another licence withdrawn, {kind:?}"),
             &one,

@@ -21,7 +21,7 @@ mod common;
 
 use common::*;
 use datumesh_core::{check_entitlement, KeyDocument, Receipt};
-use datumesh_engine::{Answer, Engine, EngineError};
+use datumesh_engine::{Answer, Clock, Engine, EngineError};
 
 const LEAF: &str = "rates.example.org/leaf";
 const A: &str = "calc.example.net/fa";
@@ -75,6 +75,23 @@ fn declaring(fns: &[&str], entries: &[(&str, Option<&str>)]) -> String {
         })
         .collect();
     format!("{{{}}}", parts.join(","))
+}
+
+/// One minute on from the world's clock (the instants of these tests are all in 2026-01-01T00:00 to 00:59).
+fn tick(w: &World) -> String {
+    let now = w.clock.now();
+    let minute: u32 = now[14..16].parse().unwrap();
+    format!("{}{:02}{}", &now[..14], minute + 1, &now[16..])
+}
+
+/// A key document recorded AFTER the figures are held, as mesh and local record one: at their clock's now (`World::declare` records in
+/// 2021, always before the checks, so it would never be seen as recorded since a check). The clock moves a minute on, the document is
+/// recorded at that instant, and the clock moves on again before the reads.
+fn record(w: &World, host: &str, declarations: &str) {
+    let at = tick(w);
+    w.clock.set(&at);
+    w.store.put_namespace(host, &key_doc_with(host, &key_for(host), declarations), &at).unwrap();
+    w.clock.set(&tick(w));
 }
 
 const FNS: [&str; 5] = [A, A2, AM, B, C];
@@ -299,7 +316,7 @@ fn e_closed_and_opened_again() {
     for kind in KINDS {
         let (w, long, want) = made(matches!(kind, Kind::LongLivedMemo0), &mut wrong, &format!("e, {kind:?}"));
         // The document with both entries, recorded while the clock is still before T.
-        w.declare(CALC, &declaring(&FNS, &[(FROM, Some(T)), (T2, None)]));
+        record(&w, CALC, &declaring(&FNS, &[(FROM, Some(T)), (T2, None)]));
         w.clock.set(AFTER_T);
         let e = reader(&w, kind, &long);
         let g = get(&e, &w, A2);

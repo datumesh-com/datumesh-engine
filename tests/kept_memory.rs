@@ -34,11 +34,6 @@ const EXT: &str = r#"{"extent":["1","2","3","4","5","6","7","8","9","10","11","1
 
 /// The list `north` of MEMBERS stored members; part(g, n) = g * n over n in 1..=20; grp(g) = the sum of the slice
 /// part(g, *) (a computed slice of its own for each g); totalk(north, k) = the list's sum + k.
-#[allow(dead_code)]
-fn big_world() -> World {
-    world_of(MEMBERS)
-}
-
 fn world_of(members: usize) -> World {
     let mut w = world();
     w.native_fn(PART, &[], &[("g", number_arg()), ("n", EXT)], |c, _, _| {
@@ -80,7 +75,18 @@ fn value_and_hash(e: &Engine, c: &datumesh_core::CellRef) -> (String, String) {
 /// Many different computed cells over the same list, each also over a computed slice of its own, under a bound: the
 /// reported bytes never pass the bound after a request; the answers (value and receipt hash) are those of an engine
 /// with no bound; and the test does press on the bound (the unbounded engine's estimate passes it many times over).
-fn bound_holds(members: usize, bound: usize, questions: i32, presses: usize) {
+///
+/// The bound is measured, not guessed: an unbounded engine in a world of its own answers the first two questions (one
+/// list reader, one computed-slice reader), and `factor` times what it then holds is the bound, so that one or two
+/// lists and some answers fit.
+fn bound_holds(members: usize, factor: usize, questions: i32, presses: usize) {
+    let probe = world_of(members);
+    let ep = engine(&probe, true, false, bounded(usize::MAX));
+    for i in 1..=2 {
+        let _ = value_and_hash(&ep, &question(&probe, i));
+    }
+    let bound = factor * ep.memo_stats().bytes;
+    assert!(bound > 0, "the estimate counts something after two questions");
     let (a, b) = (world_of(members), world_of(members));
     let (ea, eb) = (engine(&a, true, false, bounded(bound)), engine(&b, true, false, bounded(usize::MAX)));
     let mut peak = 0;
@@ -90,7 +96,7 @@ fn bound_holds(members: usize, bound: usize, questions: i32, presses: usize) {
         assert!(ea.memo_stats().bytes <= bound, "question {i}: {} bytes over the bound {bound}", ea.memo_stats().bytes);
         assert_eq!(got, value_and_hash(&eb, &question(&b, i)), "question {i}");
     }
-    assert!(peak > 0, "the estimate counts something");
+    assert!(peak > 0, "something was kept under the bound {bound}: peak {peak}");
     let held = eb.memo_stats().bytes;
     assert!(held > presses * bound, "the unbounded engine holds {held}, not over {presses} times the bound {bound}");
     // Asked again, after the bound dropped answers: still the same.
@@ -99,18 +105,18 @@ fn bound_holds(members: usize, bound: usize, questions: i32, presses: usize) {
     }
 }
 
-/// The ordinary form: 300 cells over a list of 300 members, a bound of 32 kB that the unbounded engine passes at
-/// least 4 times over (a list of 300 members alone is well over the bound, so each question reads it again).
+/// The ordinary form: 300 cells over a list of 300 members, a bound of twice what two questions hold, which the
+/// unbounded engine passes at least 4 times over by the end.
 #[test]
 fn the_reported_bytes_never_pass_the_bound_and_the_answers_do_not_change() {
-    bound_holds(SMALL, 32 * 1024, 300, 4);
+    bound_holds(SMALL, 2, 300, 4);
 }
 
-/// The large form: 3,000 cells over a 2,000-member list under 1 MB. Slow (every question reads the list again).
+/// The large form: 3,000 cells over a 2,000-member list under twice what two questions hold. Slow (every question reads the list again).
 #[test]
 #[ignore = "3,000 cells over 2,000 members: many minutes; run on request"]
 fn the_reported_bytes_never_pass_the_bound_large() {
-    bound_holds(MEMBERS, 1 << 20, 3000, 1);
+    bound_holds(MEMBERS, 2, 3000, 4);
 }
 
 /// A list too large to keep under the bound (300 members against 64 KB, once the list's estimate is over it) is still read and answered, right, and

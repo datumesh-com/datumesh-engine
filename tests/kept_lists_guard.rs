@@ -17,7 +17,6 @@ mod support;
 
 use std::sync::Arc;
 
-use common::*;
 use support::*;
 
 fn run_one(sc: fn(&mut Run), told: bool, memo0: bool) {

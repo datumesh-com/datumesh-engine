@@ -194,3 +194,7 @@ required-features = ["native-test"]
 [[test]]
 name = "stale_total"
 required-features = ["native-test"]
+
+[[test]]
+name = "signed_ahead"
+required-features = ["native-test"]

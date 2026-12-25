@@ -198,3 +198,7 @@ required-features = ["native-test"]
 [[test]]
 name = "signed_ahead"
 required-features = ["native-test"]
+
+[[test]]
+name = "one_request_written_together"
+required-features = ["native-test"]

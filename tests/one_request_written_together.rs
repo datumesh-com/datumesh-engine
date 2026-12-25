@@ -117,7 +117,7 @@ fn inputs_are_stored(w: &World) -> bool {
 }
 
 /// a. One request that works out 1,000 cells (the 1,000 members and the top) stores the same receipts, versions and
-/// checks as a request for each cell (members first, then the top), and every receipt verifies.
+///    checks as a request for each cell (members first, then the top), and every receipt verifies.
 #[test]
 fn a_request_of_a_thousand_cells_stores_what_a_request_for_each_stores() {
     const N: usize = 1000;
@@ -183,7 +183,7 @@ fn b_a_namespace_suspended_while_the_request_writes_leaves_no_version_without_it
 }
 
 /// c. A second reader looking all through the write: whenever it sees a computed version, that receipt and the receipts
-/// of its inputs are there. It polls the store from another thread while the request writes.
+///    of its inputs are there. It polls the store from another thread while the request writes.
 #[test]
 fn c_a_second_reader_never_sees_a_version_without_its_receipts() {
     for _ in 0..3 {
@@ -221,7 +221,7 @@ fn c_a_second_reader_never_sees_a_version_without_its_receipts() {
 }
 
 /// d. Exactly 256, 257 and 512 receipts in one request (members and the top): the same as a request for each cell, all
-/// stored, all verify; the batch boundaries (256 to a call) are crossed or met exactly.
+///    stored, all verify; the batch boundaries (256 to a call) are crossed or met exactly.
 #[test]
 fn d_exactly_256_257_and_512_receipts() {
     for total in [256usize, 257, 512] {
@@ -244,7 +244,7 @@ fn d_exactly_256_257_and_512_receipts() {
 }
 
 /// e. A receipt stored already among new ones (the versions and checks of some members are gone, their receipts
-/// stay; a cold engine works them out again, to the very same receipts): no error, the others stored, the versions back.
+///    stay; a cold engine works them out again, to the very same receipts): no error, the others stored, the versions back.
 #[test]
 fn e_a_receipt_that_is_stored_already_among_new_ones_is_no_error() {
     let w = world(300);

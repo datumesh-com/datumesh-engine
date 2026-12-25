@@ -206,3 +206,7 @@ required-features = ["native-test"]
 [[test]]
 name = "withdrawn_declaration"
 required-features = ["native-test"]
+
+[[test]]
+name = "read_slice_at"
+required-features = ["native-test"]

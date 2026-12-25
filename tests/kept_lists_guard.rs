@@ -93,10 +93,9 @@ fn accepted_licences_changed_between_requests_refuse_as_before() {
 
 #[test]
 fn receipts_and_records_verify_under_both_manifest_policies() {
-    for (policy, stored) in [
-        (datumesh_engine::ManifestPolicy::Store, true),
-        (datumesh_engine::ManifestPolicy::MemberSetOnly, false),
-    ] {
+    for (policy, stored) in
+        [(datumesh_engine::ManifestPolicy::Store, true), (datumesh_engine::ManifestPolicy::MemberSetOnly, false)]
+    {
         let w = world();
         let e = engine(&w, true, false, |b| b.manifests(policy));
         records_run(&w, &e, stored);

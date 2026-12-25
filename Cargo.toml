@@ -174,3 +174,11 @@ required-features = ["native-test"]
 [[test]]
 name = "unstored_081"
 required-features = ["native-test"]
+
+[[test]]
+name = "kept_lists"
+required-features = ["native-test"]
+
+[[test]]
+name = "kept_lists_guard"
+required-features = ["native-test"]

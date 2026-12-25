@@ -270,3 +270,7 @@ required-features = ["native-test"]
 [[test]]
 name = "checks_moved_together"
 required-features = ["native-test"]
+
+[[test]]
+name = "check_figures"
+required-features = ["native-test"]

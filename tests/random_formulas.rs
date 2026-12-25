@@ -112,8 +112,7 @@ fn world(uses_list: [bool; K]) -> World {
         let (l, a) = (lname(k), karg(&lname(k)));
         w.stored_fn(&l, &[(a.as_str(), r#"{"extent":["1","2","3"],"type":"number","unit":"1","valid":false}"#)]);
     }
-    for k in 0..K {
-        let list = uses_list[k];
+    for (k, &list) in uses_list.iter().enumerate() {
         w.native_fn(
             &tname(k),
             &[cname(k).as_str(), aname(k).as_str(), bname(k).as_str(), lname(k).as_str()],

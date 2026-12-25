@@ -1,0 +1,436 @@
+//! Engine, `Engine::check_figures(&self, cells: &[Cell], asof: Option<&str>) -> Result<Vec<CheckedFigure>, EngineError>` (BRIEF-check-figures.md,
+//! call 8 and the engine's side of cases 1 to 5; track 1, 25 Dec; test writer's; written before the source; names provisional; not compiled or
+//! run). One `CheckedFigure { cell, today, anew, lowest: Option<Box<CheckedFigure>> }` for each cell in the order given. `today` is what a new
+//! process would give (held figures, checks and all, writing nothing), `anew` what is worked out from the recorded cells and definitions alone: no
+//! held figure, check, mark or memory at any depth. `Outcome` is `Value(Scalar)`, `None(Option<Fault>)` or `Refused(EngineError)`; `differs()`
+//! says whether both are known and unequal; a `Refused` on either side is never a difference.
+//!
+//! 1. a good home (many shapes) after the figures were held, and after inputs changed with nobody asking again: no difference;
+//! 2. a home spoiled by hand (a receipt signed with a wrong value for a computed cell, put in with a good check): `get` gives the wrong value;
+//!    the call names it with both values, and a figure made from it is named too, with `lowest` the spoiled one;
+//! 3. the fault of 0.7.1, its store state written by hand: a figure kept over the move of `a` whose check names only the old functions
+//!    (a home made by 0.7.1: its check has the old mark and is not trusted: `get` is right, no difference); the same row with a good mark: `get`
+//!    is wrong and the call names it. (The home really made by the published 0.7.1 is the local file's;)
+//! 4. it writes nothing (every table's rows, and the checks' own columns, before and after, also after a difference), and two calls give the
+//!    same;
+//! 5. not comparable, never a difference: over the limit of steps when worked out in one go, a permission gone, a function that reads its own
+//!    as-of;
+//! 8. an engine whose memo holds old values (an input changed beneath it, the engine not told): both halves give the new value.
+//!
+//! Left out, said plainly: the anew half's statements ("no statement on `computed_versions` or `computed_checks`") cannot be counted through the
+//! call as given, since the `today` half reads those tables in the same call; a way to ask the anew half alone would let a wire count show it.
+//! The two levels above an `otherwise` (case 3) is not repeated here; k15 of kept_figure_new_input.rs holds the shape.
+
+mod common;
+
+use common::*;
+use datumesh_core::{Cell, ReceiptBuilder};
+use datumesh_engine::{CheckedFigure, Clock, Engine, EngineError, Outcome};
+use datumesh_store::Lineage;
+
+const ROW: &str = "rates.example.org/row";
+const F: &str = "calc.example.net/f";
+const G: &str = "calc.example.net/g";
+const SA: &str = "rates.example.org/sa";
+const SB: &str = "rates.example.org/sb";
+const SC: &str = "rates.example.org/sc";
+const TOP: &str = "calc.example.net/top";
+const SUMF: &str = "calc.example.net/sumf";
+const FAULTY: &str = "calc.example.net/faulty";
+const SAFE: &str = "calc.example.net/safe";
+const ABOVE: &str = "calc.example.net/above";
+const OWN: &str = "calc.example.net/own";
+const HEAVY: &str = "calc.example.net/heavy";
+const ONE: &str = r#"{"type":"number","unit":"1","valid":false}"#;
+const R1: &str = "https://rates.example.org/licences/restricted";
+const FROM: &str = "2020-01-01T00:00:00.000000Z";
+const N: usize = 6;
+
+fn ext(rows: usize) -> String {
+    let all: Vec<String> = (1..=rows).map(|n| format!(r#""{n}""#)).collect();
+    format!(r#"{{"extent":[{}],"type":"number","unit":"1","valid":false}}"#, all.join(","))
+}
+
+fn world() -> World {
+    let mut w = World::new();
+    w.stored_fn(ROW, &[("a", &ext(N))]);
+    for (f, k) in [(SA, "ka"), (SB, "kb"), (SC, "kc")] {
+        w.stored_fn(f, &[(k, ONE)]);
+    }
+    w.native_fn(F, &[ROW], &[("a", &ext(N))], |c, i, _| {
+        let v = i.read(ROW, &args(&[("a", c.args["a"].scalar().unwrap().clone())]))?;
+        Ok(add(&v, &v))
+    });
+    w.native_fn(G, &[F], &[("a", &ext(N))], |c, i, _| {
+        Ok(add(&i.read(F, &args(&[("a", c.args["a"].scalar().unwrap().clone())]))?, &num("1")))
+    });
+    // if sa = 1 then sb else sc
+    w.native_fn(TOP, &[SA, SB, SC], &[], |_, i, _| {
+        if int(&i.read(SA, &args(&[("ka", num("1"))]))?) == 1 {
+            i.read(SB, &args(&[("kb", num("1"))]))
+        } else {
+            i.read(SC, &args(&[("kc", num("1"))]))
+        }
+    });
+    // a list of worked-out cells, summed; a chain above
+    w.native_fn(SUMF, &[F], &[], |_, i, _| {
+        let ms = i.read_slice(F, &pattern(&[("a", open())]))?;
+        Ok(sum(ms.iter().map(|m| &m.input.value)))
+    });
+    // otherwise over a figure that faults, and two levels above
+    w.native_fn(FAULTY, &[SA], &[], |_, i, _| {
+        if int(&i.read(SA, &args(&[("ka", num("1"))]))?) == 0 {
+            Err(datumesh_engine::EvalError::Fault(datumesh_core::Fault::Absent))
+        } else {
+            Ok(num("5"))
+        }
+    });
+    w.native_fn(SAFE, &[FAULTY, SB], &[], |_, i, _| match i.read(FAULTY, &args(&[])) {
+        Err(datumesh_engine::EvalError::Fault(_)) => i.read(SB, &args(&[("kb", num("1"))])),
+        other => other,
+    });
+    w.native_fn(ABOVE, &[SAFE], &[], |_, i, _| i.read(SAFE, &args(&[])));
+    // a function that reads its own as-of, and a heavy one
+    let h = w.native_fn(OWN, &[SB], &[], |_, i, _| {
+        let v = i.read(SB, &args(&[("kb", num("1"))]))?;
+        Ok(if i.asof() > t(15, 0) { add(&v, &num("1000")) } else { v })
+    });
+    w.native.write().unwrap().set_asof_dependent(h);
+    w.native_fn(HEAVY, &[SB], &[], |_, i, b| {
+        let v = i.read(SB, &args(&[("kb", num("1"))]))?;
+        b.charge(500)?;
+        Ok(v)
+    });
+    w
+}
+
+fn fig(w: &World, f: &str, a: Option<usize>) -> Cell {
+    match a {
+        Some(a) => w.cell(f, &[("a", num(&a.to_string()))]),
+        None => w.cell(f, &[]),
+    }
+}
+
+fn put(w: &World, f: &str, k: &str, v: &str, tx: &str) -> String {
+    w.publish(&w.cell(f, &[(k, num("1"))]), v, tx)
+}
+
+/// Everything the good home has: rows, f(a), g(a), the `if`, the list sum, the otherwise chain.
+fn good_home(w: &World) -> Vec<Cell> {
+    for a in 1..=N {
+        w.publish(&w.cell(ROW, &[("a", num(&a.to_string()))]), &a.to_string(), &t(10, 0));
+    }
+    put(w, SA, "ka", "1", &t(10, 1));
+    put(w, SB, "kb", "10", &t(10, 2));
+    put(w, SC, "kc", "10", &t(10, 3));
+    let mut cells: Vec<Cell> = Vec::new();
+    for a in 1..=N {
+        cells.push(fig(w, F, Some(a)));
+        cells.push(fig(w, G, Some(a)));
+    }
+    cells.extend([fig(w, TOP, None), fig(w, SUMF, None), fig(w, SAFE, None), fig(w, ABOVE, None)]);
+    cells
+}
+
+fn hold(w: &World, cells: &[Cell]) {
+    let e = w.engine();
+    for c in cells {
+        let r =
+            datumesh_core::CellRef { ns: c.ns.clone(), fn_name: c.fn_name.clone(), args: c.args.clone(), asof: None };
+        e.get(&r, None).unwrap();
+    }
+}
+
+fn value_of(w: &World, c: &Cell) -> String {
+    let r = datumesh_core::CellRef { ns: c.ns.clone(), fn_name: c.fn_name.clone(), args: c.args.clone(), asof: None };
+    match w.engine().get(&r, None) {
+        Ok(a @ datumesh_engine::Answer::Receipt(_)) => receipt_of(&a).value().lexical().to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn differs(figs: &[CheckedFigure]) -> Vec<String> {
+    figs.iter()
+        .filter(|f| f.differs())
+        .map(|f| format!("{}: today {:?}, anew {:?}", f.cell.id(), f.today, f.anew))
+        .collect()
+}
+
+fn text(o: &Outcome) -> String {
+    match o {
+        Outcome::Value(v) => v.lexical().to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------- 1
+
+/// 1. A good home: no difference, right after holding, and after inputs changed with nobody asking again (the held figure is old, today's
+///    answer is worked out again: not a difference).
+#[test]
+fn c1_a_good_home_has_no_difference() {
+    let w = world();
+    let cells = good_home(&w);
+    hold(&w, &cells);
+    let e = w.engine();
+    let figs = e.check_figures(&cells, None).unwrap();
+    assert_eq!(figs.len(), cells.len(), "one for each cell, in the order given");
+    for (f, c) in figs.iter().zip(&cells) {
+        assert_eq!(&f.cell, c, "in the order given");
+    }
+    assert_eq!(differs(&figs), Vec::<String>::new(), "right after holding");
+    // Inputs change and nobody asks again.
+    w.publish(&w.cell(ROW, &[("a", num("2"))]), "50", &t(11, 0));
+    put(&w, SC, "kc", "99", &t(11, 1));
+    put(&w, SA, "ka", "2", &t(11, 2));
+    let figs = w.engine().check_figures(&cells, None).unwrap();
+    assert_eq!(differs(&figs), Vec::<String>::new(), "after inputs changed and nobody asked again");
+    let top = figs.iter().find(|f| f.cell == fig(&w, TOP, None)).unwrap();
+    assert_eq!(
+        (text(&top.today), text(&top.anew)),
+        ("99".to_string(), "99".to_string()),
+        "today is worked out again, not the held 10"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------- 2
+
+/// 2. Spoiled by hand: a receipt with a wrong value for f(5) put in with a good check. `get` is wrong; the call names it, and g(5), made from
+///    it, with `lowest` the spoiled one.
+#[test]
+fn c2_a_home_spoiled_by_hand_is_named_with_the_lowest() {
+    let w = world();
+    let mut hashes = Vec::new();
+    for a in 1..=N {
+        hashes.push(w.publish(&w.cell(ROW, &[("a", num(&a.to_string()))]), &a.to_string(), &t(10, 0)));
+    }
+    // f(6), made honestly, shows the receipt's shape; f(5) is signed with a wrong value and put in with a good check.
+    let good = w
+        .engine()
+        .get(
+            &datumesh_core::CellRef {
+                ns: CALC.into(),
+                fn_name: "f".into(),
+                args: args(&[("a", num("6"))]),
+                asof: None,
+            },
+            None,
+        )
+        .unwrap();
+    let r6 = receipt_of(&good);
+    let c5 = fig(&w, F, Some(5));
+    let spoiled = ReceiptBuilder::new()
+        .cell(c5.clone())
+        .value(num("999"))
+        .valid(r6.valid().clone())
+        .asof(r6.asof())
+        .tx(r6.tx())
+        .issued(r6.issued())
+        .publisher(r6.publisher())
+        .signer_host(r6.signer_host())
+        .inputs([hashes[4].clone()])
+        .licence(r6.licence())
+        .summary("f(5).")
+        .sign(&key_for(MESH))
+        .unwrap();
+    let h = w.store.put_receipt(&receipt_json(&spoiled)).unwrap();
+    let fn_row = c5_row_fn(&w);
+    let lineage = Lineage {
+        fns: vec![fn_row.clone()],
+        names: vec![ROW.to_string()],
+        name_fns: vec![fn_row],
+        hosts: vec![RATES.to_string()],
+        input_licences: vec!["CC-BY-4.0".to_string()],
+    };
+    let horizon = w.store.seq_horizon().unwrap();
+    w.store.put_computed_checked(&c5.id(), r6.tx(), &h, &lineage, (horizon, &w.clock.now())).unwrap();
+    assert_eq!(value_of(&w, &c5), "999", "setup: get gives the wrong value");
+    // g(5), made from the spoiled figure by an honest engine, holds 1000.
+    let g5 = fig(&w, G, Some(5));
+    assert_eq!(value_of(&w, &g5), "1000", "setup: the figure above it is made from the spoiled one");
+    let figs = w.engine().check_figures(&[c5.clone(), g5.clone(), fig(&w, F, Some(1))], None).unwrap();
+    let (f5, g5f, f1) = (&figs[0], &figs[1], &figs[2]);
+    assert!(f5.differs(), "the spoiled figure is named: {f5:?}");
+    assert_eq!((text(&f5.today), text(&f5.anew)), ("999".to_string(), "10".to_string()), "both values");
+    assert!(g5f.differs(), "the figure made from it is named too: {g5f:?}");
+    assert_eq!((text(&g5f.today), text(&g5f.anew)), ("1000".to_string(), "11".to_string()));
+    assert_eq!(g5f.lowest.as_ref().map(|l| l.cell.clone()), Some(c5), "`lowest` is the spoiled one");
+    assert!(!f1.differs(), "and an untouched figure is not named");
+}
+
+/// The function hash of `row`.
+fn c5_row_fn(w: &World) -> String {
+    w.cell(ROW, &[("a", num("1"))]).fn_hash
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------- 3
+
+/// The store state of the fault of 0.7.1 written by hand: `top = if sa = 1 then sb else sc`; a 1, b 10, c 10; then a 2 (the figure kept: its
+/// receipt still cites the old a and b, its check names only sa and sb, born after a 2); then c 99. Returns the cell.
+fn kept_over_the_move(w: &World) -> Cell {
+    let ha1 = put(w, SA, "ka", "1", &t(10, 1));
+    let hb = put(w, SB, "kb", "10", &t(10, 2));
+    put(w, SC, "kc", "10", &t(10, 3));
+    let top = fig(w, TOP, None);
+    put(w, SA, "ka", "2", &t(11, 0));
+    let kept = ReceiptBuilder::new()
+        .cell(top.clone())
+        .value(num("10"))
+        .valid(datumesh_core::Args::new())
+        .asof(t(10, 3))
+        .tx(t(10, 3))
+        .issued(t(10, 3))
+        .publisher(CALC)
+        .signer_host(MESH)
+        .inputs([ha1, hb])
+        .licence("CC-BY-4.0")
+        .summary("top.")
+        .sign(&key_for(MESH))
+        .unwrap();
+    let h = w.store.put_receipt(&receipt_json(&kept)).unwrap();
+    let (fa, fb) = (w.cell(SA, &[("ka", num("1"))]).fn_hash, w.cell(SB, &[("kb", num("1"))]).fn_hash);
+    let mut fns = vec![fa.clone(), fb.clone()];
+    fns.sort();
+    let lineage = Lineage {
+        fns,
+        names: vec![SA.to_string(), SB.to_string()],
+        name_fns: vec![fa, fb],
+        hosts: vec![RATES.to_string()],
+        input_licences: vec!["CC-BY-4.0".to_string(); 2],
+    };
+    let horizon = w.store.seq_horizon().unwrap();
+    w.store.put_computed_checked(&top.id(), &t(10, 3), &h, &lineage, (horizon, &w.clock.now())).unwrap();
+    put(w, SC, "kc", "99", &t(11, 1));
+    top
+}
+
+/// 3a. A home made by 0.7.1 (its check has the old mark, and is not trusted): `get` is right, the call names nothing.
+#[test]
+fn c3a_the_check_of_an_old_home_is_not_trusted_and_nothing_differs() {
+    let w = world();
+    let top = kept_over_the_move(&w);
+    w.db().client().batch_execute("UPDATE computed_checks SET mark = ''").unwrap();
+    assert_eq!(value_of(&w, &top), "99", "get walks the version and works it out again");
+    let figs = w.engine().check_figures(&[top], None).unwrap();
+    assert_eq!(differs(&figs), Vec::<String>::new());
+}
+
+/// 3b. The same row with a good mark: `get` is wrong (10) and the call names it.
+#[test]
+fn c3b_a_good_mark_on_the_old_row_is_named() {
+    let w = world();
+    let top = kept_over_the_move(&w);
+    assert_eq!(value_of(&w, &top), "10", "setup: with a good mark get is wrong, as 0.7.1's was");
+    let figs = w.engine().check_figures(&[top], None).unwrap();
+    assert!(figs[0].differs(), "{:?}", figs[0]);
+    assert_eq!((text(&figs[0].today), text(&figs[0].anew)), ("10".to_string(), "99".to_string()));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------- 4
+
+fn snapshot(w: &World) -> Vec<String> {
+    let mut out: Vec<String> =
+        ["receipts", "versions", "computed_versions", "computed_checks", "manifests", "function_marks", "cells"]
+            .iter()
+            .map(|t| format!("{t}: {}", w.db().count(t)))
+            .collect();
+    let checks = w
+        .db()
+        .client()
+        .query("SELECT cell_id || '|' || tx || '|' || checked_seq || '|' || checked_recorded || '|' || mark FROM computed_checks ORDER BY 1", &[])
+        .unwrap();
+    out.extend(checks.iter().map(|r| r.get::<_, String>(0)));
+    out
+}
+
+/// 4. It writes nothing, also after a difference, and two calls give the same.
+#[test]
+fn c4_it_writes_nothing_and_two_calls_agree() {
+    let w = world();
+    let top = kept_over_the_move(&w);
+    for a in 1..=N {
+        w.publish(&w.cell(ROW, &[("a", num(&a.to_string()))]), &a.to_string(), &t(10, 0));
+    }
+    let mut cells: Vec<Cell> = (1..=N).flat_map(|a| [fig(&w, F, Some(a)), fig(&w, G, Some(a))]).collect();
+    hold(&w, &cells);
+    cells.push(top);
+    let before = snapshot(&w);
+    let first = w.engine().check_figures(&cells, None).unwrap();
+    assert!(!differs(&first).is_empty(), "setup: a difference is there");
+    let after = snapshot(&w);
+    assert_eq!(before, after, "every table's rows and the checks' columns, before and after, with a difference");
+    let second = w.engine().check_figures(&cells, None).unwrap();
+    assert_eq!(format!("{first:?}"), format!("{second:?}"), "two calls give the same");
+    assert_eq!(snapshot(&w), before);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------- 5
+
+/// 5. Not comparable, never a difference: over the limit when worked out in one go; a permission gone; a function that reads its own as-of.
+#[test]
+fn c5_what_cannot_be_compared_is_not_a_difference() {
+    let w = world();
+    let cells = good_home(&w);
+    hold(&w, &cells);
+    let heavy = fig(&w, HEAVY, None);
+    let own = fig(&w, OWN, None);
+    hold(&w, &[heavy.clone(), own.clone()]);
+    // Over the limit: an engine with a small fuel works the heavy figure out anew and cannot; today it is held.
+    let small = w.engine_with(|b| b.fuel(100));
+    let figs = small.check_figures(&[heavy.clone()], None).unwrap();
+    eprintln!("check_figures: over the limit: {:?}", figs[0]);
+    assert!(!figs[0].differs(), "over the limit is not a difference");
+    // A function that reads its own as-of.
+    let figs = w.engine().check_figures(&[own.clone()], None).unwrap();
+    eprintln!("check_figures: own as-of: {:?}", figs[0]);
+    assert!(!figs[0].differs(), "a function that reads its own as-of is not a difference");
+    // A permission gone: f(1) over a restricted leaf, declared, then the declaration vanishes.
+    let v = world();
+    v.publish_licensed(&v.cell(ROW, &[("a", num("1"))]), "7", &t(10, 0), R1);
+    v.declare(CALC, &format!(r#"{{"{F}":[{{"licence":"{R1}","valid_from":"{FROM}"}}]}}"#));
+    let f1 = fig(&v, F, Some(1));
+    hold(&v, &[f1.clone()]);
+    v.declare(CALC, r#"{"calc.example.net/unused":[{"licence":"https://rates.example.org/licences/restricted","valid_from":"2020-01-01T00:00:00.000000Z"}]}"#);
+    let figs = v.engine().check_figures(&[f1], None).unwrap();
+    eprintln!("check_figures: permission gone: {:?}", figs[0]);
+    assert!(!figs[0].differs(), "a permission gone is not a difference");
+    assert!(
+        matches!(figs[0].anew, Outcome::Refused(EngineError::Unlicensed { .. }))
+            || matches!(figs[0].today, Outcome::Refused(_)),
+        "{:?}",
+        figs[0]
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------- 8
+
+/// 8. An engine whose memo holds old values (an input changed beneath it and the engine not told): both halves give the new value.
+#[test]
+fn c8_a_memo_filled_with_old_values_changes_nothing() {
+    let w = world();
+    let cells = good_home(&w);
+    let store: std::sync::Arc<dyn datumesh_store::Store + Send + Sync> = w.store.clone();
+    // An engine that is NOT registered in the world, so `publish` does not tell it.
+    let e = std::sync::Arc::new(
+        Engine::builder(store, MESH)
+            .signing_key(key_for(MESH))
+            .clock(std::sync::Arc::new(w.clock.clone()))
+            .runtime(std::sync::Arc::new(SharedNative(w.native.clone())))
+            .build()
+            .unwrap(),
+    );
+    for c in &cells {
+        let r =
+            datumesh_core::CellRef { ns: c.ns.clone(), fn_name: c.fn_name.clone(), args: c.args.clone(), asof: None };
+        e.get(&r, None).unwrap();
+    }
+    put(&w, SC, "kc", "99", &t(11, 1));
+    put(&w, SA, "ka", "2", &t(11, 2));
+    w.publish(&w.cell(ROW, &[("a", num("3"))]), "70", &t(11, 3));
+    let figs = e.check_figures(&cells, None).unwrap();
+    assert_eq!(differs(&figs), Vec::<String>::new(), "the old memo is not what either half gives");
+    let top = figs.iter().find(|f| f.cell == fig(&w, TOP, None)).unwrap();
+    assert_eq!((text(&top.today), text(&top.anew)), ("99".to_string(), "99".to_string()));
+    let f3 = figs.iter().find(|f| f.cell == fig(&w, F, Some(3))).unwrap();
+    assert_eq!((text(&f3.today), text(&f3.anew)), ("140".to_string(), "140".to_string()));
+}

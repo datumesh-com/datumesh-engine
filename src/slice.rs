@@ -249,6 +249,86 @@ pub(crate) fn extent_cells(
     Ok(out.into_iter().map(|args| Cell { ns: ns.into(), fn_name: f.into(), fn_hash: fn_hash.into(), args }).collect())
 }
 
+/// The cells a runtime gives for a slice of a computed function, in place of its extent (SPEC 15.13, "A slice at the keys
+/// of a list"): in key order, each once.
+#[derive(Debug)]
+pub(crate) struct Given {
+    pub(crate) cells: Vec<Cell>,
+    /// The key the read is kept and found by. The slice object does not say which cells were given, so its id alone
+    /// would find the members of one list for another's: the id, and a hash of the cells' open arguments.
+    pub(crate) key: String,
+}
+
+impl Given {
+    /// Checks each of `cells` against the signature and `pattern`, and puts them in key order.
+    pub(crate) fn new(
+        slice: &Slice,
+        desc: &FunctionDescriptor,
+        pattern: &SlicePattern,
+        cells: &[Args],
+    ) -> Result<Given, Error> {
+        if cells.len() as u128 > MAX_CELLS {
+            return Err(invalid(ErrorCode::CanonLimit, "$.args".into(), "a slice of more than 1,048,576 cells"));
+        }
+        let outside =
+            |k: &str| invalid(ErrorCode::Slice, format!("$.args.{k}"), "a given cell is not one of the slice");
+        let mut list: Vec<&Args> = Vec::with_capacity(cells.len());
+        for args in cells {
+            if let Some(k) = args.keys().find(|k| !pattern.contains_key(*k)) {
+                return Err(outside(k));
+            }
+            for (k, p) in pattern {
+                let v = args.get(k).and_then(Arg::scalar).ok_or_else(|| outside(k))?;
+                let ty = desc.signature.args.get(k).map(|d| d.ty).ok_or_else(|| outside(k))?;
+                let within = v.ty() == ty
+                    && match p {
+                        Pattern::Value(x) => x == v,
+                        Pattern::Open => true,
+                        Pattern::Range { lo, hi } => {
+                            cmp_lexical(ty, lo.lexical(), v.lexical()) != Ordering::Greater
+                                && cmp_lexical(ty, v.lexical(), hi.lexical()) != Ordering::Greater
+                        }
+                    };
+                if !within {
+                    return Err(outside(k));
+                }
+            }
+            list.push(args);
+        }
+        let order = |a: &&Args, b: &&Args| {
+            let pairs = a.values().filter_map(Arg::scalar).zip(b.values().filter_map(Arg::scalar));
+            pairs
+                .map(|(x, y)| cmp_lexical(x.ty(), x.lexical(), y.lexical()))
+                .find(|o| o.is_ne())
+                .unwrap_or(Ordering::Equal)
+        };
+        if !list.windows(2).all(|w| order(&w[0], &w[1]).is_lt()) {
+            list.sort_by(order);
+            list.dedup();
+        }
+        let function = slice.function_name();
+        let (ns, f) = function.rsplit_once('/').unwrap_or(("", &function));
+        let cell = |args: &Args| Cell {
+            ns: ns.into(),
+            fn_name: f.into(),
+            fn_hash: slice.fn_hash().into(),
+            args: args.clone(),
+        };
+        let mut open = String::new();
+        for args in &list {
+            for (k, _) in pattern.iter().filter(|(_, p)| !matches!(p, Pattern::Value(_))) {
+                let v = args.get(k).and_then(Arg::scalar).map(Scalar::lexical).unwrap_or_default();
+                // Each with its length before it: no two lists give one text.
+                open.push_str(&v.len().to_string());
+                open.push(':');
+                open.push_str(v);
+            }
+        }
+        let key = format!("{}@{}", slice.id(), datumesh_core::sha256_hex(open.as_bytes()));
+        Ok(Given { cells: list.into_iter().map(cell).collect(), key })
+    }
+}
+
 fn max_lex<'a>(ty: Type, a: &'a str, b: &'a str) -> &'a str {
     if cmp_lexical(ty, a, b) == Ordering::Less {
         b

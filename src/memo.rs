@@ -48,6 +48,9 @@
 //! never kept. One over a computed function holds its members' answers, and is used while nothing they rest on moved
 //! (`Req::list_stands`, one statement); it is dropped when the accepted licences change.
 //!
+//! A list is kept, found and dropped by its key, [`SliceRead::key`]: the slice id, and for a slice of a computed function
+//! at cells the runtime gave, a hash of those cells too. The slice id does not say which cells were given.
+//!
 //! The lock is held for map operations only: never while the store is asked, nor while what was dropped is freed.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -167,7 +170,7 @@ impl Node {
     }
 }
 
-/// A list kept, by slice id.
+/// A list kept, by its key ([`SliceRead::key`]).
 struct Kept {
     read: Arc<SliceRead>,
     /// A sequence number of the function (`fn_seq`) at which the list was the slice's.
@@ -205,7 +208,7 @@ struct State {
     /// The revision of the last [`Memo::clear`]: an evaluation that began before it keeps
     /// nothing (it may have read what the clear was for). Since 0.8.1.
     cleared: u64,
-    /// The kept lists, by slice id, and by when they were last used.
+    /// The kept lists, by key, and by when they were last used.
     lists: HashMap<String, Kept>,
     list_order: BTreeMap<u64, String>,
     members: usize,
@@ -476,7 +479,7 @@ impl Memo {
         }
     }
 
-    /// The list kept of slice `id`, with the function's sequence number it was last known to stand at; and the count
+    /// The list kept under the key `id` ([`SliceRead::key`]), with the function's sequence number it was last known to stand at; and the count
     /// of clears, for [`put_list`](Memo::put_list).
     pub(crate) fn list(&self, id: &str) -> (u64, Option<(Arc<SliceRead>, i64)>) {
         let mut guard = self.lock();
@@ -520,7 +523,7 @@ impl Memo {
         if s.lists_cleared != cleared {
             return read;
         }
-        let id = read.slice.id().to_string();
+        let id = read.key.clone();
         if let Some(k) = s.lists.get(&id) {
             if k.read.seq() > read.seq() {
                 return read;
@@ -569,7 +572,8 @@ impl Memo {
         let held = self.lock().held.computed(&read.entry);
         match held {
             Some(h)
-                if h.member_ans.len() == read.member_ans.len()
+                if h.key == read.key
+                    && h.member_ans.len() == read.member_ans.len()
                     && h.member_ans.iter().zip(&read.member_ans).all(|(a, b)| Arc::ptr_eq(a, b)) =>
             {
                 h

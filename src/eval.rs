@@ -28,7 +28,7 @@ use crate::memo::Entry;
 use crate::runtime::{Budget, FnBinding, Input, Inputs, Member, Pattern, SlicePattern};
 use crate::sign::receipt_json;
 use crate::size::{args as args_bytes, text};
-use crate::slice::{cells_slice, extent_cells, spec_of, versions_slice, Spec};
+use crate::slice::{cells_slice, extent_cells, spec_of, versions_slice, Given, Spec};
 use crate::whatif::{scoped_hash, Scope};
 
 /// The earliest instant: the asof and tx of a computed receipt with no inputs.
@@ -197,6 +197,10 @@ impl FaultAns {
 /// A slice read as of an asof: its entry and manifest, and its members.
 #[derive(Debug)]
 pub(crate) struct SliceRead {
+    /// What the read is kept and found by: the slice id, and for given cells a hash of them ([`Given::key`]).
+    pub(crate) key: String,
+    /// Over a computed function, at cells its runtime gave (`Inputs::read_slice_at`), not those of its extent.
+    pub(crate) given: bool,
     pub(crate) entry: String,
     pub(crate) manifest: Arc<Vec<u8>>,
     /// The manifest object the bytes are of (for the member-set row); none for a slice read from
@@ -260,12 +264,19 @@ impl SliceRead {
         self.stands.as_ref().map_or(self.seen_seq, |s| s.born)
     }
 
+    /// The cells it was read at, when they were given: every one is a member.
+    fn given_cells(&self) -> Option<Given> {
+        self.given
+            .then(|| Given { cells: self.member_ans.iter().map(|a| a.cell.clone()).collect(), key: self.key.clone() })
+    }
+
     /// An estimate of the bytes it takes, its members' answers left out (a slice over a computed function shares them).
     pub(crate) fn own_bytes(&self) -> usize {
         // A hash in the manifest object: the string and its text.
         const HASH: usize = 104;
         std::mem::size_of::<SliceRead>()
             + text(self.entry.len())
+            + text(self.key.len())
             + text(self.fn_name.len())
             + self.manifest.len()
             + self.slice.canonical().len() * 3
@@ -435,7 +446,7 @@ pub(crate) struct Req<'e> {
     names: HashMap<String, HashMap<String, Option<(String, String)>>>,
     /// Cells answered, by asof then cell id.
     done: HashMap<String, HashMap<String, Done>>,
-    /// Slices read, by (asof, slice id).
+    /// Slices read, by (asof, key: [`SliceRead::key`]).
     slices: HashMap<(String, String), Arc<SliceRead>>,
     fresh: Vec<Fresh>,
     /// The lineage checks to write for stored versions found fresh that have none (see [`Backfill`]).
@@ -1107,7 +1118,10 @@ impl<'e> Req<'e> {
                 Use::Slice(old) => {
                     let old_members: Vec<(String, Scalar)> =
                         old.members.iter().map(|m| (m.id.clone(), m.value.clone())).collect();
-                    self.check_slice(&old.entry, &old.slice, Some(&old_members), &asof)?
+                    {
+                        let given = old.given_cells();
+                        self.check_slice(&old.entry, &old.slice, given.as_ref(), Some(&old_members), &asof)?
+                    }
                 }
             };
             match check {
@@ -1640,7 +1654,7 @@ impl<'e> Req<'e> {
             };
             let Ok(slice) = Slice::from_json(&row.slice) else { return Ok(Check::Differs) };
             let slice = Arc::new(slice);
-            return match self.check_slice(entry, &slice, None, asof)? {
+            return match self.check_slice(entry, &slice, None, None, asof)? {
                 Check::Same(Rd::Slice(now), name, hash) if now.entry == entry => {
                     Ok(Check::Same(Rd::Slice(now), name, hash))
                 }
@@ -1649,7 +1663,11 @@ impl<'e> Req<'e> {
         };
         let Ok(m) = Manifest::from_json(&bytes) else { return Ok(Check::Differs) };
         let slice = Arc::new(m.slice().clone());
-        let check = self.check_slice(entry, &slice, None, asof)?;
+        let given = match self.given_members(&m)? {
+            Ok(given) => given,
+            Err(()) => return Ok(Check::Differs),
+        };
+        let check = self.check_slice(entry, &slice, given.as_ref(), None, asof)?;
         let Check::Same(Rd::Slice(now), name, hash) = check else { return Ok(check) };
         if now.entry == entry {
             return Ok(Check::Same(Rd::Slice(now), name, hash));
@@ -1668,6 +1686,26 @@ impl<'e> Req<'e> {
             }
         }
         Ok(if same_members(&old, &now) { Check::Same(Rd::Slice(now), name, hash) } else { Check::Differs })
+    }
+
+    /// The cells to look at again for the manifest `m` of a slice over a computed function: `None` when they are its
+    /// extent's (as many as it has members; a stored function's too), else those of its members, which the runtime gave.
+    /// An error: a member's receipt is not held.
+    #[allow(clippy::type_complexity)]
+    fn given_members(&mut self, m: &Manifest) -> Result<Result<Option<Given>, ()>, EngineError> {
+        let slice = m.slice();
+        let Some(desc) = self.eng.descriptor_of(slice.fn_hash())? else { return Ok(Ok(None)) };
+        let Some(Spec::Cells { pattern }) = spec_of(slice).filter(|_| desc.lang != STORED) else { return Ok(Ok(None)) };
+        let extent = extent_cells(&slice.function_name(), slice.fn_hash(), &desc, &pattern);
+        if extent.is_ok_and(|cells| cells.len() == m.members().len()) {
+            return Ok(Ok(None));
+        }
+        let mut cells = Vec::with_capacity(m.members().len());
+        for h in m.members() {
+            let Some(p) = self.receipt(h)? else { return Ok(Err(())) };
+            cells.push(p.receipt.cell().args.clone());
+        }
+        Ok(Given::new(slice, &desc, &pattern, &cells).map(Some).map_err(|_| ()))
     }
 
     /// G3, "inserted since" (decided 26 Nov): a stored-function slice's row stands for a read as of
@@ -1707,6 +1745,8 @@ impl<'e> Req<'e> {
         self.budget.work(1).map_err(fail)?;
         let fn_hash = slice.fn_hash().to_string();
         let shell = SliceRead {
+            key: slice.id().to_string(),
+            given: false,
             entry: entry.to_string(),
             manifest: Arc::new(Vec::new()),
             set: None,
@@ -1732,11 +1772,13 @@ impl<'e> Req<'e> {
 
     /// Reads `slice` again as of `asof` (its name resolving to its function). With `old`
     /// (the old members' cell ids and values) it is the same when the entry is, or when the
-    /// cells and values are; without, the caller compares.
+    /// cells and values are; without, the caller compares. `given`: at those cells, as it was read; every other input
+    /// being the same, the runtime would give them again, and a list that changed is another input that differs.
     fn check_slice(
         &mut self,
         entry: &str,
         slice: &Arc<Slice>,
+        given: Option<&Given>,
         old: Option<&[(String, Scalar)]>,
         asof: &str,
     ) -> Result<Check, EngineError> {
@@ -1747,7 +1789,13 @@ impl<'e> Req<'e> {
         }
         let Some(desc) = self.eng.descriptor_of(slice.fn_hash())? else { return Ok(Check::Differs) };
         let Some(spec) = spec_of(slice) else { return Ok(Check::Differs) };
-        let now = match self.slice_at(&name, slice.clone(), desc, spec, asof).map_err(fail)? {
+        if let (Spec::Cells { pattern }, None, true) = (&spec, given, desc.lang != STORED) {
+            // Read at given cells that are not known any more: no extent says which.
+            if extent_cells(&name, slice.fn_hash(), &desc, pattern).is_err() {
+                return Ok(Check::Differs);
+            }
+        }
+        let now = match self.slice_at(&name, slice.clone(), desc, spec, given, asof).map_err(fail)? {
             SliceOutcome::Ready(s) => s,
             SliceOutcome::Pending(list) => return Ok(Check::Pending(list)),
             SliceOutcome::Absent(_) => return Ok(Check::Differs),
@@ -1763,16 +1811,19 @@ impl<'e> Req<'e> {
 
     /// The slice `slice` of function `fn_name` (descriptor `desc`) as of `asof`: for a
     /// stored function its members from the store; for a computed one the cells of its
-    /// extent, each answered (pending when one is not yet); a version slice's versions.
+    /// extent, or the cells `given`, each answered (pending when one is not yet); a version slice's versions.
     fn slice_at(
         &mut self,
         fn_name: &str,
         slice: Arc<Slice>,
         desc: Arc<FunctionDescriptor>,
         spec: Spec,
+        given: Option<&Given>,
         asof: &str,
     ) -> Result<SliceOutcome, EvalError> {
-        let key = (asof.to_string(), slice.id().to_string());
+        // Every place that keeps or finds the read goes by this key, never by the slice id alone.
+        let id = given.map_or_else(|| slice.id().to_string(), |g| g.key.clone());
+        let key = (asof.to_string(), id.clone());
         if let Some(s) = self.slices.get(&key) {
             return Ok(SliceOutcome::Ready(s.clone()));
         }
@@ -1794,7 +1845,7 @@ impl<'e> Req<'e> {
                 let mut cleared = None;
                 if self.scope.is_none() && self.through.is_some() && self.eng.memo.keeps_lists() {
                     self.horizon().map_err(eng_eval)?;
-                    let (count, found) = self.eng.memo.list(slice.id());
+                    let (count, found) = self.eng.memo.list(&id);
                     cleared = Some(count);
                     if let Some((s, _)) = found.filter(|(s, _)| s.asof.as_str() <= asof) {
                         if self.list_stands(&s, asof)? {
@@ -1803,7 +1854,10 @@ impl<'e> Req<'e> {
                         }
                     }
                 }
-                let cells = extent_cells(fn_name, &fn_hash, &desc, pattern).map_err(EvalError::InvalidInput)?;
+                let cells = match given {
+                    Some(g) => g.cells.clone(),
+                    None => extent_cells(fn_name, &fn_hash, &desc, pattern).map_err(EvalError::InvalidInput)?,
+                };
                 let mut pending = Vec::new();
                 let mut absent: Option<String> = None;
                 // In key order, up to the first member without a value (SPEC 15.13, 15.12):
@@ -1951,6 +2005,8 @@ impl<'e> Req<'e> {
         hashes.dedup();
         let manifest = Manifest::new((*slice).clone(), hashes).map_err(EvalError::InvalidInput)?;
         let s = Arc::new(SliceRead {
+            key: id,
+            given: given.is_some(),
             entry: manifest.entry(),
             manifest: Arc::new(manifest.canonical()),
             fn_name: fn_name.to_string(),
@@ -1983,6 +2039,14 @@ impl<'e> Req<'e> {
         };
         self.slices.insert(key, s.clone());
         Ok(SliceOutcome::Ready(s))
+    }
+
+    /// Notes a slice read for [`Req::flush`]. Of two reads with one entry, one at given cells stays: its manifest is
+    /// stored whatever the policy.
+    fn note_slice(&mut self, s: &Arc<SliceRead>) {
+        if s.given || !self.slice_reads.get(&s.entry).is_some_and(|held| held.given) {
+            self.slice_reads.insert(s.entry.clone(), s.clone());
+        }
     }
 
     /// Keeps the lists over computed functions read by a request that succeeded and stored what it made.
@@ -2096,7 +2160,7 @@ impl<'e> Req<'e> {
             Err(e) => return Err(store_err("high_water")(e)),
         };
         if hw.fn_seq > st.born {
-            self.eng.memo.forget_list(s.slice.id(), s);
+            self.eng.memo.forget_list(&s.key, s);
             return Ok(false);
         }
         Ok(hw.host_at == st.host_at)
@@ -2383,7 +2447,7 @@ impl<'e> Req<'e> {
         if f.unsigned {
             for rd in &read {
                 if let Rd::Slice(s) = rd {
-                    self.slice_reads.insert(s.entry.clone(), s.clone());
+                    self.note_slice(s);
                 }
             }
             let entries: BTreeSet<String> = read.iter().map(|r| r.entry().to_string()).collect();
@@ -2593,7 +2657,7 @@ impl<'e> Req<'e> {
         let hash = receipt.hash().to_string();
         for rd in read {
             if let Rd::Slice(s) = rd {
-                self.slice_reads.insert(s.entry.clone(), s.clone());
+                self.note_slice(s);
             }
         }
         let written = how.computed && !how.dependent && !self.stores_nothing();
@@ -2966,6 +3030,8 @@ impl<'e> Req<'e> {
                 continue;
             }
             let stored = match self.eng.manifests {
+                // No extent gives these members again.
+                _ if s.given => true,
                 ManifestPolicy::Store => true,
                 ManifestPolicy::MemberSetOnly => false,
                 ManifestPolicy::StoreUpTo(n) => set.members().len() <= n,
@@ -3289,9 +3355,10 @@ impl Reader<'_, '_> {
         slice: Arc<Slice>,
         desc: Arc<FunctionDescriptor>,
         spec: Spec,
+        given: Option<&Given>,
     ) -> Result<Arc<SliceRead>, EvalError> {
         let asof = self.asof.clone();
-        match self.req.slice_at(fn_name, slice, desc, spec, &asof)? {
+        match self.req.slice_at(fn_name, slice, desc, spec, given, &asof)? {
             SliceOutcome::Ready(s) => {
                 // 1 + members, once the members are obtained.
                 self.budget.charge_shared(1 + s.members.len() as u64)?;
@@ -3379,7 +3446,32 @@ impl Inputs for Reader<'_, '_> {
             let asof = self.asof.clone();
             let (fn_hash, desc) = self.function(fn_name, &asof, None)?;
             let slice = cells_slice(fn_name, &fn_hash, &desc, pattern).map_err(EvalError::InvalidInput)?;
-            let s = self.slice_read(fn_name, Arc::new(slice), desc, Spec::Cells { pattern: pattern.clone() })?;
+            let s = self.slice_read(fn_name, Arc::new(slice), desc, Spec::Cells { pattern: pattern.clone() }, None)?;
+            Ok(s.members.iter().map(|m| Member::new(m.args.clone(), m.input())).collect())
+        })();
+        self.guard(r)
+    }
+
+    fn read_slice_at(
+        &mut self,
+        fn_name: &str,
+        pattern: &SlicePattern,
+        cells: &[Args],
+    ) -> Result<Vec<Member>, EvalError> {
+        if let Some(e) = self.stopped() {
+            return Err(e);
+        }
+        let r = (|| {
+            self.declared(fn_name)?;
+            let asof = self.asof.clone();
+            let (fn_hash, desc) = self.function(fn_name, &asof, None)?;
+            let slice = cells_slice(fn_name, &fn_hash, &desc, pattern).map_err(EvalError::InvalidInput)?;
+            if desc.lang == STORED {
+                return Err(EvalError::Runtime(format!("{fn_name} is stored: its slice has the cells recorded")));
+            }
+            let given = Given::new(&slice, &desc, pattern, cells).map_err(EvalError::InvalidInput)?;
+            let spec = Spec::Cells { pattern: pattern.clone() };
+            let s = self.slice_read(fn_name, Arc::new(slice), desc, spec, Some(&given))?;
             Ok(s.members.iter().map(|m| Member::new(m.args.clone(), m.input())).collect())
         })();
         self.guard(r)
@@ -3412,7 +3504,7 @@ impl Inputs for Reader<'_, '_> {
             }
             let slice = versions_slice(&cell, from, to).map_err(EvalError::InvalidInput)?;
             let spec = Spec::Versions { to: to.to_string() };
-            let s = self.slice_read(fn_name, Arc::new(slice), desc, spec)?;
+            let s = self.slice_read(fn_name, Arc::new(slice), desc, spec, None)?;
             Ok(s.members.iter().map(MemberRec::input).collect())
         })();
         self.guard(r)

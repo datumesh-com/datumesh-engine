@@ -381,6 +381,7 @@ pub fn datumesh_engine::Inputs::read_blob(&mut self, &str, u64) -> core::result:
 pub fn datumesh_engine::Inputs::read_cell(&mut self, &str, &datumesh_core::model::Args) -> core::result::Result<datumesh_engine::Input, datumesh_engine::EvalError>
 pub fn datumesh_engine::Inputs::read_pinned(&mut self, &str, &str, &datumesh_core::model::Args) -> core::result::Result<datumesh_engine::Input, datumesh_engine::EvalError>
 pub fn datumesh_engine::Inputs::read_slice(&mut self, &str, &datumesh_engine::SlicePattern) -> core::result::Result<alloc::vec::Vec<datumesh_engine::Member>, datumesh_engine::EvalError>
+pub fn datumesh_engine::Inputs::read_slice_at(&mut self, &str, &datumesh_engine::SlicePattern, &[datumesh_core::model::Args]) -> core::result::Result<alloc::vec::Vec<datumesh_engine::Member>, datumesh_engine::EvalError>
 pub fn datumesh_engine::Inputs::read_versions(&mut self, &str, &datumesh_core::model::Args, &str, &str) -> core::result::Result<alloc::vec::Vec<datumesh_engine::Input>, datumesh_engine::EvalError>
 pub trait datumesh_engine::Runtime: core::marker::Send + core::marker::Sync
 pub fn datumesh_engine::Runtime::asof_dependent(&self, &datumesh_core::descriptor::FunctionDescriptor) -> bool

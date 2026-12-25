@@ -178,6 +178,25 @@ pub trait Inputs {
     /// manifest the engine stores. Costs 1 + members, charged once the members are obtained.
     fn read_slice(&mut self, fn_name: &str, pattern: &SlicePattern) -> Result<Vec<Member>, EvalError>;
 
+    /// [`read_slice`](Inputs::read_slice) of a function that is not stored, at the cells `cells` in place of those of
+    /// its extent (SPEC 15.13, "A slice at the keys of a list"; provisional, the class layer): each gives every declared
+    /// argument a value, within `pattern`. The members come in key order, a cell given twice once, and every one must
+    /// have a value (`E_FORMULA_ABSENT`). The slice object, and so the entry's slice id, is the one of `read_slice`; the
+    /// members hash tells the lists apart, and the engine stores the manifest whatever its policy, since no extent gives
+    /// it again. The list is the runtime's to account for: what it was made from is read, and is an input, by itself.
+    /// Costs 1 + members.
+    ///
+    /// Provided: [`EvalError::Runtime`] (an `Inputs` that offers none; the engine's inputs override it).
+    fn read_slice_at(
+        &mut self,
+        fn_name: &str,
+        pattern: &SlicePattern,
+        cells: &[Args],
+    ) -> Result<Vec<Member>, EvalError> {
+        let _ = (fn_name, pattern, cells);
+        Err(EvalError::Runtime("these inputs offer no slice at given cells".into()))
+    }
+
     /// The versions of the stored cell of `fn_name` with `args` whose `tx` is in `[from, to]`,
     /// as known as of the evaluation's asof, ascending by `tx` (SPEC 15.13 `versions`): a
     /// version slice, one `inputs` entry, `to` a candidate for the receipt's `asof`. `to` after

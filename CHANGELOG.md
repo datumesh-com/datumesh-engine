@@ -4,6 +4,10 @@ All notable changes to `datumesh-engine`.
 
 ## Unreleased
 
+**A slice of a computed function at given cells** (provisional, the class layer; SPEC 15.13): `Inputs::read_slice_at(fn_name,
+pattern, cells)` reads the cells the runtime names in place of the function's extent. The entry is a slice's as any other; the
+manifest of such a read is always stored, since no extent gives its members again. A provided method: no implementer changes.
+
 Speed: many computed cells over one stored list. No answer, receipt or error changes; no store change. One new method.
 
 - **A list is read once.** A slice over a stored function is kept between requests as one copy, shared by the memo's

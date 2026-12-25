@@ -811,8 +811,12 @@ impl Engine {
                 ))
             };
             let Some(Spec::Cells { pattern }) = spec_of(&slice) else { return Err(not_listed()) };
-            let cells =
-                extent_cells(&slice.function_name(), slice.fn_hash(), &desc, &pattern).map_err(EngineError::Invalid)?;
+            // With no extent the slice was read at cells the runtime gave: only the stored manifest says which.
+            let cells = match extent_cells(&slice.function_name(), slice.fn_hash(), &desc, &pattern) {
+                Ok(cells) => cells,
+                Err(e) if e.code() == ErrorCode::Slice => return Ok(None),
+                Err(e) => return Err(EngineError::Invalid(e)),
+            };
             for cell in cells {
                 let v = self.store.computed_asof(&cell.id(), asof).map_err(|e| StoreError::new("computed_asof", e))?;
                 hashes.push(v.ok_or_else(not_listed)?.receipt_hash);

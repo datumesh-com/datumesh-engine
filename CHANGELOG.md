@@ -2,6 +2,24 @@
 
 All notable changes to `datumesh-engine`.
 
+## Unreleased
+
+Speed: many computed cells over one stored list. No answer, receipt or error changes; no store change. One new method.
+
+- **A list is read once.** A slice over a stored function is kept between requests as one copy, shared by the memo's
+  answers that read it, and used while the store says that no version of the slice was stored since (one probe of the
+  function's sequence number; the slice's when that moved). `EngineBuilder::kept_lists(members)` sets how much is kept
+  (default 250,000 members in all, about 1 kB each, the least recently used list dropped first; 0 keeps nothing).
+  `clear_memo` drops the lists too, and `memo_stats` counts their bytes.
+- **A list's record is written once.** The member-set row and the manifest of a kept list are not written again by the
+  engine that has written them.
+- **A list's licences are found once** and kept with it, instead of from every member's receipt several times for each
+  cell. What they allow is judged by each request.
+- **Fixed: a stale total with a reader and a writer at once.** A list read while an older answer was rechecked was used
+  by the evaluation that followed, whose born order number was taken after it: a member stored in between was hidden
+  from the result's lineage check, and the old value was answered until the list changed again. The order number is now
+  taken before a request's first list.
+
 ## 0.8.1 (2026-12-22)
 
 Patch: the stale read (datumesh-local 0.7.1, item 1). A long-lived process whose memo held an input that another

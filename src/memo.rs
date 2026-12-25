@@ -332,10 +332,7 @@ impl Memo {
                         .map(|u| match u {
                             Use::Cell { id, hash, .. } => id.len() + hash.len() + std::mem::size_of_val(u) + 160,
                             // Shared by the answers that read it: counted where it is held.
-                            Use::Slice(r) => {
-                                (r.entry.len() + r.manifest.len() + r.members.len() * 400 + 200)
-                                    / Arc::strong_count(r).max(1)
-                            }
+                            Use::Slice(r) => r.shared_bytes(),
                         })
                         .sum::<usize>()
                     + a.names

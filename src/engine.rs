@@ -18,6 +18,7 @@ use crate::check::{check_args, check_no_slice};
 use crate::clock::{Clock, SystemClock};
 use crate::error::{ConfigError, EngineError, EvalError, StoreError};
 use crate::eval::{exhausted, is_instant, parse_stored, Done, Req, Use};
+use crate::kept::KeptLists;
 use crate::memo::Memo;
 use crate::runtime::{Budget, Runtime};
 use crate::slice::{extent_cells, spec_of, Spec};
@@ -44,6 +45,8 @@ pub const DEFAULT_FUEL: u64 = 10_000_000;
 pub const DEFAULT_WORK_FACTOR: u64 = 16;
 /// The default memo capacity, in entries.
 pub const DEFAULT_MEMO_CAPACITY: usize = 1_000_000;
+/// The members of stored lists kept between requests by default ([`EngineBuilder::kept_lists`]): about 1 kB each.
+const DEFAULT_KEPT_MEMBERS: usize = 250_000;
 
 /// The answer to "the value of this cell as of A".
 #[non_exhaustive]
@@ -94,6 +97,7 @@ pub struct EngineBuilder {
     pub(crate) fuel: u64,
     pub(crate) work_limit: Option<u64>,
     pub(crate) memo_capacity: usize,
+    pub(crate) kept_members: usize,
     pub(crate) licence: String,
     pub(crate) summary: Option<Arc<SummaryFn>>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -163,6 +167,15 @@ impl EngineBuilder {
     /// turns the memo off: every request then validates through the store.
     pub fn memo_capacity(mut self, entries: usize) -> Self {
         self.memo_capacity = entries;
+        self
+    }
+
+    /// How much of the lists read (slices over stored functions) the engine keeps between requests, as one shared copy
+    /// each: at most `members` members in all (default 250,000, about 1 kB each; an empty list counts as one), the
+    /// list used least recently dropped first. 0 keeps nothing. A kept list is used only while the store says that no
+    /// version of the slice was stored since it was read, whoever wrote, so no answer depends on this setting.
+    pub fn kept_lists(mut self, members: usize) -> Self {
+        self.kept_members = members;
         self
     }
 
@@ -244,6 +257,7 @@ impl EngineBuilder {
             store_past_reads: self.store_past_reads,
             accepted: RwLock::new(self.accepted),
             memo: Memo::new(self.memo_capacity),
+            kept: KeptLists::new(self.kept_members),
             memo_through: AtomicI64::new(MEMO_THROUGH_UNKNOWN),
             descriptors: Cache::new(DESCRIPTOR_CACHE),
             receipts: Cache::new(RECEIPT_CACHE),
@@ -277,6 +291,8 @@ pub struct Engine {
     /// [`Engine::set_accepted_licences`].
     pub(crate) accepted: RwLock<BTreeSet<String>>,
     pub(crate) memo: Memo,
+    /// The stored lists kept between requests ([`EngineBuilder::kept_lists`]).
+    pub(crate) kept: KeptLists,
     /// The order number through which the memo knows every stored version ([`Engine::memo_known_through`]);
     /// [`MEMO_THROUGH_UNKNOWN`] until told. Since 0.8.1.
     pub(crate) memo_through: AtomicI64,
@@ -374,7 +390,7 @@ pub struct MemoStats {
     /// Slices over stored functions read by answers held (matched by pattern against new
     /// stored versions). Since 0.3.0.
     pub slice_patterns: usize,
-    /// An estimate of the bytes these take.
+    /// An estimate of the bytes these take, the lists kept between requests ([`EngineBuilder::kept_lists`]) included.
     pub approx_bytes: usize,
 }
 
@@ -391,6 +407,7 @@ impl Engine {
             fuel: DEFAULT_FUEL,
             work_limit: None,
             memo_capacity: DEFAULT_MEMO_CAPACITY,
+            kept_members: DEFAULT_KEPT_MEMBERS,
             licence: "CC-BY-4.0".into(),
             summary: None,
             clock: Arc::new(SystemClock),
@@ -822,9 +839,11 @@ impl Engine {
     }
 
     /// Drops every memoised answer. Since 0.8.1 the evaluations running when it is called keep
-    /// nothing in the memo either (they began before the clear).
+    /// nothing in the memo either (they began before the clear). The lists kept between requests
+    /// ([`EngineBuilder::kept_lists`]) are dropped too: after it, every answer is read from the store again.
     pub fn clear_memo(&self) {
         self.memo.clear();
+        self.kept.clear();
     }
 
     /// Tells the engine that its memo knows every stored version whose order number
@@ -854,7 +873,9 @@ impl Engine {
 
     /// Sizes of the memo and of the dirty set.
     pub fn memo_stats(&self) -> MemoStats {
-        self.memo.stats()
+        let mut stats = self.memo.stats();
+        stats.approx_bytes += self.kept.approx_bytes();
+        stats
     }
 }
 

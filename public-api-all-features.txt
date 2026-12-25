@@ -224,6 +224,7 @@ pub fn datumesh_engine::EngineBuilder::build(self) -> core::result::Result<datum
 pub fn datumesh_engine::EngineBuilder::clock(self, alloc::rcs::arc::Arc<dyn datumesh_engine::Clock>) -> Self
 pub fn datumesh_engine::EngineBuilder::depth_limit(self, usize) -> Self
 pub fn datumesh_engine::EngineBuilder::fuel(self, u64) -> Self
+pub fn datumesh_engine::EngineBuilder::kept_lists(self, usize) -> Self
 pub fn datumesh_engine::EngineBuilder::licence(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn datumesh_engine::EngineBuilder::manifests(self, datumesh_engine::ManifestPolicy) -> Self
 pub fn datumesh_engine::EngineBuilder::memo_capacity(self, usize) -> Self

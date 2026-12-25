@@ -222,6 +222,12 @@
 //! wrote, and tells the engine with [`Engine::memo_known_through`]; a computation's lineage check
 //! is then born no later than that point, so a version the memo may have missed is above it.
 //!
+//! A slice over a stored function is read from the store once and kept between requests, as one copy shared by the
+//! answers that read it ([`EngineBuilder::kept_lists`]). It is not part of the memo and does not depend on what the
+//! engine is told: each request uses it only after the store has said that no version of the slice was stored since,
+//! by whomever, and only as of the asof it was read at or later. Names, licences accepted, declarations and a
+//! scenario's overrides are judged by each request.
+//!
 //! Since 0.8.1 three guards keep a stale memo from reaching the store (the stale read of
 //! datumesh-local 0.7.0): (1) the born order number above; (2) a new receipt that read a stored
 //! cell from the memo is not stored when that cell's version is no longer the one read (or one
@@ -347,6 +353,7 @@ mod clock;
 mod engine;
 mod error;
 mod eval;
+mod kept;
 mod memo;
 #[cfg(feature = "native-test")]
 pub mod native_test;

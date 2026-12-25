@@ -11,7 +11,8 @@
 //! succeeded.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use datumesh_core::{
     inherit_licence, is_unrooted, lexical, Arg, Args, Cell, Declarations, Error as CoreError, ErrorCode, Fault,
@@ -194,9 +195,13 @@ pub(crate) struct SliceRead {
     /// was recorded after the read's asof: a changed slice has a version, so its seq is at least 1,
     /// and a row of 0 is never reused (`reuse_entry`). Stores refuse a negative seq.
     pub(crate) seen_seq: i64,
-    /// The members' licences from the stored row (G3), when the read is from it: the members are
-    /// not read, so these stand for them.
-    pub(crate) row_licences: Option<Vec<String>>,
+    /// The members' distinct licences, in the order met: found once, from the members' receipts
+    /// ([`Req::slice_licences`]), or the stored row's (G3) when the read is from it (its members are not read).
+    licences: OnceLock<Vec<String>>,
+    /// The withdrawal that left a member out, as (tx, asof) (SPEC 8.2), when there is one.
+    withdrawn: Option<(String, String)>,
+    /// Whether this engine has written the slice's member-set row and manifest (set once they are committed).
+    recorded: AtomicBool,
     /// The as-of the read was made at (the member-set row's `asof`).
     pub(crate) asof: String,
     pub(crate) slice: Arc<Slice>,
@@ -214,6 +219,13 @@ pub(crate) struct SliceRead {
     /// The latest member tx (by recorded time, CONTRACT-guard-patch G9).
     tx: Option<String>,
     memo: bool,
+}
+
+impl SliceRead {
+    /// An estimate of the bytes it takes, divided among those that hold it.
+    pub(crate) fn shared_bytes(self: &Arc<Self>) -> usize {
+        (self.entry.len() + self.manifest.len() + self.members.len() * 400 + 200) / Arc::strong_count(self).max(1)
+    }
 }
 
 /// A member of a slice read.
@@ -414,6 +426,15 @@ enum SliceOutcome {
     Pending(Vec<Pend>),
     /// A member over a computed function has no value (since the instant given).
     Absent(String),
+}
+
+/// What [`Req::kept_slice`] found.
+struct KeptSlice {
+    /// The count of clears when it was looked for.
+    cleared: u64,
+    held: Option<Arc<SliceRead>>,
+    /// The slice's seq, when it was read.
+    seq: Option<i64>,
 }
 
 /// What a frame's step leads to.
@@ -1578,7 +1599,9 @@ impl<'e> Req<'e> {
             manifest: Arc::new(Vec::new()),
             set: None,
             seen_seq: row.seen_seq,
-            row_licences: Some(row.licences.clone()),
+            licences: OnceLock::from(row.licences.clone()),
+            withdrawn: None,
+            recorded: AtomicBool::new(false),
             asof: row.asof.clone(),
             fn_name: name.clone(),
             fn_hash: fn_hash.clone(),
@@ -1648,6 +1671,8 @@ impl<'e> Req<'e> {
         let mut seen_seq = 0i64;
         // The withdrawal that left a member out, as (tx, asof) (SPEC 8.2), when there is one.
         let mut withdrawn_at: Option<(String, String)> = None;
+        // The read is kept for later requests, unless the lists were cleared since (the count of clears).
+        let mut keep: Option<u64> = None;
         match (&spec, computed) {
             (Spec::Cells { pattern }, true) => {
                 let cells = extent_cells(fn_name, &fn_hash, &desc, pattern).map_err(EvalError::InvalidInput)?;
@@ -1705,45 +1730,81 @@ impl<'e> Req<'e> {
                 // Values, hashes, tx and asof from the store's columns and its typed-argument
                 // index (store 0.3.2): no receipt bytes; the receipts are not needed to read a
                 // slice, only to sign what is read.
-                // The slice's seq is read before its members (G3): a change after it is one the
-                // row does not hold, and the reuse check sees it as an insertion since.
-                seen_seq = self.eng.store.slice_seq(&slice).map_err(store_err("slice_seq"))?;
-                let found = self.eng.store.slice_values(&slice, asof).map_err(store_err("slice_values"))?;
-                for v in found {
-                    // The member's answer is not before the time the store recorded it (G9): a
-                    // backfill signed earlier is an answer from its recording on.
-                    let asof = std::cmp::max(v.version.asof.clone(), v.version.recorded.clone());
-                    members.push(MemberRec {
-                        id: v.version.cell_id,
-                        hash: v.version.receipt_hash,
-                        value: v.value,
-                        args: v.cell.args,
-                        tx: v.version.tx,
-                        asof,
-                        recorded: v.version.recorded,
-                        scoped: false,
-                    });
+                // The request's horizon before its first list: a recheck reads a list before any frame evaluates, and
+                // the evaluation takes that reading. Born after it, the result would hide a version stored in between
+                // from its lineage check, and the old value would be answered from then on.
+                if self.scope.is_none() {
+                    self.horizon().map_err(eng_eval)?;
                 }
-                if let Some(scope) = self.scope.clone() {
-                    apply_scope(&scope, &slice, asof, &mut members);
-                }
+                let looked = match &spec {
+                    Spec::Cells { .. } if self.eng.kept.enabled() => Some(self.kept_slice(&slice, asof)?),
+                    _ => None,
+                };
+                let (cleared, held, seq) = match looked {
+                    Some(k) => (Some(k.cleared), k.held, k.seq),
+                    None => (None, None, None),
+                };
+                let changed = match held {
+                    Some(s) => {
+                        if self.scope.is_none() {
+                            self.slices.insert(key, s.clone());
+                            return Ok(SliceOutcome::Ready(s));
+                        }
+                        // A scenario over it: its overrides apply to a copy.
+                        seen_seq = s.seen_seq;
+                        members = s.members.clone();
+                        withdrawn_at = s.withdrawn.clone();
+                        false
+                    }
+                    None => {
+                        // The slice's seq is read before its members (G3): a change after it is one the
+                        // row does not hold, and the reuse check sees it as an insertion since.
+                        seen_seq = match seq {
+                            Some(seq) => seq,
+                            None => self.eng.store.slice_seq(&slice).map_err(store_err("slice_seq"))?,
+                        };
+                        let found = self.eng.store.slice_values(&slice, asof).map_err(store_err("slice_values"))?;
+                        for v in found {
+                            // The member's answer is not before the time the store recorded it (G9): a
+                            // backfill signed earlier is an answer from its recording on.
+                            let asof = std::cmp::max(v.version.asof.clone(), v.version.recorded.clone());
+                            members.push(MemberRec {
+                                id: v.version.cell_id,
+                                hash: v.version.receipt_hash,
+                                value: v.value,
+                                args: v.cell.args,
+                                tx: v.version.tx,
+                                asof,
+                                recorded: v.version.recorded,
+                                scoped: false,
+                            });
+                        }
+                        // SPEC 8.2: a withdrawal that left a member out counts for the reader's time.
+                        withdrawn_at = self
+                            .eng
+                            .store
+                            .slice_withdrawn_latest(&slice, asof)
+                            .map_err(store_err("slice_withdrawn_latest"))?;
+                        self.eng.store.slice_changed_after(&slice, asof).map_err(store_err("slice_changed_after"))?
+                    }
+                };
                 // Holding past the asof: when no version of a matching cell answers later, else
                 // at the asof only. Versions stored later are the dirty set's.
                 // A version recorded (or answering) after the asof: the members as of a later
-                // asof may differ from these, so the row is not reused (G3).
-                let changed =
-                    self.eng.store.slice_changed_after(&slice, asof).map_err(store_err("slice_changed_after"))?;
+                // asof may differ from these, so the row is not reused (G3), nor the list kept.
                 if changed {
                     seen_seq = 0;
                 }
                 hi = if self.eng.memo.enabled() && changed { Some(just_after(asof)) } else { None };
+                match self.scope.clone() {
+                    Some(scope) => apply_scope(&scope, &slice, asof, &mut members),
+                    None if !changed => keep = cleared,
+                    None => {}
+                }
                 let to = match &spec {
                     Spec::Versions { to, .. } => Some(to.clone()),
                     Spec::Cells { .. } => None,
                 };
-                // SPEC 8.2: a withdrawal that left a member out counts for the reader's time.
-                withdrawn_at =
-                    self.eng.store.slice_withdrawn_latest(&slice, asof).map_err(store_err("slice_withdrawn_latest"))?;
                 lo = members
                     .iter()
                     .map(|m| m.asof.clone())
@@ -1766,7 +1827,9 @@ impl<'e> Req<'e> {
             tx: members.iter().map(|m| m.recorded.clone()).chain(withdrawn_at.as_ref().map(|w| w.0.clone())).max(),
             set: Some(manifest),
             seen_seq,
-            row_licences: None,
+            licences: OnceLock::new(),
+            withdrawn: withdrawn_at,
+            recorded: AtomicBool::new(false),
             asof: asof.to_string(),
             members,
             member_ans,
@@ -1775,8 +1838,34 @@ impl<'e> Req<'e> {
             memo,
             slice,
         });
+        let s = match keep {
+            Some(cleared) => self.eng.kept.put(cleared, s),
+            None => s,
+        };
         self.slices.insert(key, s.clone());
         Ok(SliceOutcome::Ready(s))
+    }
+
+    /// The list kept of `slice` by an earlier request, when it is the slice as of `asof`: it was read as of `asof` or
+    /// earlier, no version answered after that read's asof, and none of the slice was stored since (the check of
+    /// [`reuse_entry`](Req::reuse_entry): the function's seq as it was, else the slice's). The seqs are read in this
+    /// request, after the barrier, and a version takes its number and commits under the store's one lock: one stored
+    /// since, by whomever and however early its times, has moved them.
+    fn kept_slice(&self, slice: &Slice, asof: &str) -> Result<KeptSlice, EvalError> {
+        let (cleared, found) = self.eng.kept.get(slice.id());
+        let Some((s, at)) = found.filter(|(s, _)| s.asof.as_str() <= asof) else {
+            return Ok(KeptSlice { cleared, held: None, seq: None });
+        };
+        let now = self.eng.store.fn_seq(slice.fn_hash()).map_err(store_err("fn_seq"))?;
+        if now != at {
+            let seq = self.eng.store.slice_seq(slice).map_err(store_err("slice_seq"))?;
+            if seq != s.seen_seq {
+                self.eng.kept.forget(slice.id(), &s);
+                return Ok(KeptSlice { cleared, held: None, seq: Some(seq) });
+            }
+            self.eng.kept.confirm(slice.id(), &s, now);
+        }
+        Ok(KeptSlice { cleared, held: Some(s), seq: None })
     }
 
     /// A stored receipt by hash, parsed (cached).
@@ -2321,33 +2410,14 @@ impl<'e> Req<'e> {
         Ok(None)
     }
 
-    /// The licences of the input receipts of `read` (SPEC 8.5): one per receipt read, every
-    /// member of a slice included (a stored slice's members from their receipts in the store).
+    /// The licences of the input receipts of `read` (SPEC 8.5): one per cell read, and a slice's members' distinct
+    /// licences ([`slice_licences`](Req::slice_licences)). The rule depends on the set only.
     fn licences(&mut self, read: &[Rd]) -> Result<Vec<String>, EngineError> {
         let mut out = Vec::new();
         for rd in read {
             match rd {
                 Rd::Cell { ans, .. } => out.push(ans.licence.clone()),
-                Rd::Slice(s) if s.row_licences.is_some() => {
-                    out.extend(s.row_licences.iter().flatten().cloned());
-                }
-                Rd::Slice(s) if s.computed => out.extend(s.member_ans.iter().map(|a| a.licence.clone())),
-                Rd::Slice(s) => {
-                    for m in &s.members {
-                        if m.scoped {
-                            out.push(self.eng.licence.clone());
-                            continue;
-                        }
-                        let Some(p) = self.receipt(&m.hash)? else {
-                            return Err(StoreError::new(
-                                "receipt",
-                                datumesh_store::Error::NotFound { what: "receipt", key: m.hash.clone() },
-                            )
-                            .into());
-                        };
-                        out.push(p.receipt.licence().to_string());
-                    }
-                }
+                Rd::Slice(s) => out.extend_from_slice(self.slice_licences(s)?),
             }
         }
         Ok(out)
@@ -2436,28 +2506,40 @@ impl<'e> Req<'e> {
         self.entitled_with(f, &licences, r)
     }
 
-    /// The licences of a fresh slice read's members, as the licence rule reads them (a scoped
-    /// member counts with the mesh's own licence).
-    fn slice_licences(&self, s: &SliceRead) -> Result<Vec<String>, EngineError> {
-        if s.computed {
-            return Ok(s.member_ans.iter().map(|a| a.licence.clone()).collect());
+    /// The distinct licences of a slice read's members, as the licence rule reads them (a stored member's from its
+    /// receipt; a scoped member counts with the mesh's own licence). Found once for each read and kept with it:
+    /// receipts never change. What the licences allow is judged by each request.
+    fn slice_licences<'s>(&self, s: &'s SliceRead) -> Result<&'s [String], EngineError> {
+        if let Some(l) = s.licences.get() {
+            return Ok(l);
         }
-        let mut out = Vec::with_capacity(s.members.len());
-        for m in &s.members {
-            if m.scoped {
-                out.push(self.eng.licence.clone());
-                continue;
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out: Vec<String> = Vec::new();
+        let mut add = |l: &str| {
+            if !seen.contains(l) {
+                seen.insert(l.to_string());
+                out.push(l.to_string());
             }
-            let Some(p) = self.receipt(&m.hash)? else {
-                return Err(StoreError::new(
-                    "receipt",
-                    datumesh_store::Error::NotFound { what: "receipt", key: m.hash.clone() },
-                )
-                .into());
-            };
-            out.push(p.receipt.licence().to_string());
+        };
+        if s.computed {
+            s.member_ans.iter().for_each(|a| add(&a.licence));
+        } else {
+            for m in &s.members {
+                if m.scoped {
+                    add(&self.eng.licence);
+                    continue;
+                }
+                let Some(p) = self.receipt(&m.hash)? else {
+                    return Err(StoreError::new(
+                        "receipt",
+                        datumesh_store::Error::NotFound { what: "receipt", key: m.hash.clone() },
+                    )
+                    .into());
+                };
+                add(p.receipt.licence());
+            }
         }
-        Ok(out)
+        Ok(s.licences.get_or_init(|| out))
     }
 
     /// Whether the request writes nothing but slice definitions: a read as of a past time when
@@ -2590,6 +2672,10 @@ impl<'e> Req<'e> {
         let reads: Vec<Arc<SliceRead>> = self.slice_reads.values().cloned().collect();
         for s in reads {
             let Some(set) = &s.set else { continue };
+            // Written by this engine already: a kept list's record is not written again.
+            if s.recorded.load(Ordering::Acquire) {
+                continue;
+            }
             let stored = match self.eng.manifests {
                 ManifestPolicy::Store => true,
                 ManifestPolicy::MemberSetOnly => false,
@@ -2600,9 +2686,11 @@ impl<'e> Req<'e> {
             }
             // The members' distinct licences (G3): from their receipts, as the rule reads them.
             let mut row = datumesh_store::MemberSet::from_manifest(set, s.tx.as_deref(), &s.asof);
-            row.licences = self.slice_licences(&s)?;
+            row.licences = self.slice_licences(&s)?.to_vec();
             row.seen_seq = s.seen_seq;
             self.eng.store.put_member_set(&row).map_err(|e| StoreError::new("put_member_set", e))?;
+            // Each put has committed.
+            s.recorded.store(true, Ordering::Release);
         }
         for f in &self.fresh {
             self.eng.store.put_receipt(&f.bytes).map_err(|e| StoreError::new("put_receipt", e))?;

@@ -48,6 +48,8 @@ impl Wire {
             for client in listener.incoming() {
                 let Ok(client) = client else { continue };
                 let Ok(server) = TcpStream::connect((host.as_str(), port)) else { continue };
+                let _ = client.set_nodelay(true);
+                let _ = server.set_nodelay(true);
                 let (c2s_from, c2s_to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
                 let counts = c.clone();
                 let rows = rw.clone();

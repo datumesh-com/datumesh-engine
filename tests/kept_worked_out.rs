@@ -1046,10 +1046,12 @@ fn random_walk_over_the_events() {
             let mut d = Diff::new(&wa, &wb, told, |b| b.store_past_reads(false));
             d.fresh_past_off = true;
             let (mut rebinds, mut at) = (0i64, [1usize, 1, 2]);
-            // As in life: the clock stands a little after the last event, so a read with no as-of is as of then, and
-            // a binding is later than every read made before it.
+            // As in life: the clock stands a little after the last event (half a second after it, between it and the next
+            // one), so a read with no as-of is as of then, and a binding is later than every read made before it. Equal
+            // instants, and a binding committed after its stamp, are the subject of a test on the branch store-upgrade; here
+            // the instants differ, as in life.
             let set_clock = |d: &Diff| {
-                let now = tx(d.n + 201);
+                let now = tx(d.n + 200).replace(".000000Z", ".500000Z");
                 wa.clock.set(&now);
                 wb.clock.set(&now);
             };

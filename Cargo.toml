@@ -286,3 +286,7 @@ required-features = ["native-test"]
 [[test]]
 name = "given_members_proved"
 required-features = ["native-test"]
+
+[[test]]
+name = "receipts_parsed_once"
+required-features = ["native-test"]

@@ -234,3 +234,7 @@ datumesh-store = { git = "https://github.com/datumesh-com/datumesh-store", rev =
 [[test]]
 name = "withdrawn_declaration_closed"
 required-features = ["native-test"]
+
+[[test]]
+name = "withdrawn_declaration_deep"
+required-features = ["native-test"]

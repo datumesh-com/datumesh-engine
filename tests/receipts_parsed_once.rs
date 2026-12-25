@@ -201,7 +201,7 @@ fn c_asking_for_the_terms_parses_nothing_more_and_changes_no_receipt() {
 }
 
 /// d. `receipt_terms` of a hash the store does not hold, and of a figure just made in this question (read with `read_cell`, whose Input carries
-/// the receipt hash after the read): None, no error.
+///    the receipt hash after the read): None, no error.
 #[test]
 fn d_unknown_and_just_made_receipts_have_no_terms_and_no_error() {
     let w = plain();
@@ -223,7 +223,7 @@ fn e_a_tampered_receipt_is_refused_as_today() {
         .unwrap();
     let mut c = w.db().client();
     c.batch_execute(&format!(
-        "SET session_replication_role = replica; UPDATE receipts SET bytes = overlay(bytes placing '\\x20'::bytea from 10 for 1) WHERE hash = '{hash}'"
+        "SET session_replication_role = replica; ALTER TABLE receipts DROP CONSTRAINT receipts_asof_is_the_receipts; UPDATE receipts SET bytes = overlay(bytes placing '\\x20'::bytea from 10 for 1) WHERE hash = '{hash}'"
     ))
     .unwrap();
     let r = w.engine().get(&w.cellref(PA, &[("id", n(3))]), None);

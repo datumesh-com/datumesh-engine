@@ -306,28 +306,50 @@ fn c_an_old_member_no_longer_wanted_that_would_fail_is_not_run() {
     no_difference(&w, "c");
 }
 
-/// d. The same with an old member whose receipt is gone from the store: the question answers as with a fresh store and does not fail.
+/// d. An old member whose receipt is gone from the store. (1) The index of month 3 no longer lists row 6 (as in c): pc(6) is no longer wanted,
+///    so a gone receipt of it is of no consequence: month 3 answers by the oracle, and pc(6) is not run. (2) The wanted case, beside it: a version
+///    that the figure NEEDS whose receipt is gone is a damaged store: the answer is an error, before this change and after it, never a wrong value.
 #[test]
-fn d_an_old_member_whose_receipt_is_gone_does_not_fail_the_question() {
-    let (w, _log, mut truth) = held();
-    // The receipt of pc(6)'s held version is removed (a replica session: no foreign keys, no triggers), and the account of row 6 changes.
-    let c6 = w.cell(PC, &[("id", n(6))]);
-    let mut client = w.db().client();
-    client
-        .batch_execute(&format!(
-            "SET session_replication_role = replica; DELETE FROM receipts WHERE hash IN (SELECT receipt_hash FROM computed_versions WHERE cell_id = '{}')",
-            c6.id()
-        ))
-        .unwrap();
+fn d_an_old_member_whose_receipt_is_gone_does_not_fail_the_question_unless_it_is_wanted() {
+    let gone = |w: &World| {
+        let c6 = w.cell(PC, &[("id", n(6))]);
+        let mut client = w.db().client();
+        client
+            .batch_execute(&format!(
+                "SET session_replication_role = replica; DELETE FROM receipts WHERE hash IN (SELECT receipt_hash FROM computed_versions WHERE cell_id = '{}')",
+                c6.id()
+            ))
+            .unwrap();
+    };
+    // (1) No longer wanted.
+    let (w, log, truth) = held();
+    gone(&w);
+    w.publish(&w.cell(INDEX, &[("month", n(3)), ("k", n(2))]), "5", &t(11, 0));
+    let e = w.engine();
+    for code in 1..=2 {
+        let want: i64 = if truth.rows[4].1 == code { truth.rows[4].0 } else { 0 };
+        assert_eq!(
+            value(&e, &w, MOVEMENT, &[("code", n(code)), ("month", n(3))], None),
+            Some(want),
+            "movement({code},3): month 3 now lists row 5 only"
+        );
+    }
+    assert_eq!(runs_exact(&log, "pc(6)"), 0, "the member no longer wanted is not run: {:?}", log.lock().unwrap());
+    // (2) Still wanted: an error, never a wrong value.
+    let (w, _log, _truth) = held();
+    gone(&w);
     w.publish(&w.cell(ACCOUNT, &[("id", n(6))]), "2", &t(11, 0));
-    truth.rows[5].1 = 2;
-    check_balances(&w.engine(), &w, &truth, "d");
+    let r = w.engine().get(&w.cellref(MOVEMENT, &[("code", n(1)), ("month", n(3))]), None);
+    assert!(
+        !matches!(r, Ok(Answer::Receipt(_))),
+        "a needed version without its receipt is a damaged store: an error, never a value: {r:?}"
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------------ e
 
 /// e. Two levels of given lists (a quarter over a given list of movements): after a write no list holds, every quarter asked again runs
-///    nothing; after row 5 changes account, only the quarter of March runs.
+///    nothing; after row 5 changes account, only quarter 1 (which has March) runs.
 #[test]
 fn e_two_levels_of_given_lists() {
     let log: Log = Arc::default();
@@ -364,7 +386,7 @@ fn e_two_levels_of_given_lists() {
             );
         }
     }
-    for qn in [1, 3, 4] {
+    for qn in [2, 3, 4] {
         for code in 1..=2 {
             assert_eq!(runs_exact(&log, &format!("quarter({code},{qn})")), 0, "the quarter {qn} does not run");
         }

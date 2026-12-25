@@ -202,3 +202,7 @@ required-features = ["native-test"]
 [[test]]
 name = "one_request_written_together"
 required-features = ["native-test"]
+
+[[test]]
+name = "withdrawn_declaration"
+required-features = ["native-test"]

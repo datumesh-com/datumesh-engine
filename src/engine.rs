@@ -798,7 +798,7 @@ impl Engine {
 
     /// The store's barrier (CONTRACT-guard-patch review item 2): called once per request, before its
     /// first store read, so that a version recorded at or before the request's asof is seen.
-    fn barrier(&self) -> Result<(), EngineError> {
+    pub(crate) fn barrier(&self) -> Result<(), EngineError> {
         self.store.barrier().map_err(|e| StoreError::new("barrier", e).into())
     }
 

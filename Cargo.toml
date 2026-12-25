@@ -250,3 +250,7 @@ required-features = ["native-test"]
 [[test]]
 name = "whatif_many"
 required-features = ["native-test"]
+
+[[test]]
+name = "keep_at_limit"
+required-features = ["native-test"]

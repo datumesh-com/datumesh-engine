@@ -48,6 +48,10 @@ all-features = true
 
 # The integration tests use the native-test runtime: `cargo test --all-features`.
 [[test]]
+name = "withdrawn_declaration_deep"
+required-features = ["native-test"]
+
+[[test]]
 name = "stored"
 required-features = ["native-test"]
 

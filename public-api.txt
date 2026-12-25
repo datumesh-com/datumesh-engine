@@ -172,6 +172,17 @@ pub fn datumesh_engine::ScenarioOverride::eq(&self, &Self) -> bool
 impl core::fmt::Debug for datumesh_engine::ScenarioOverride
 pub fn datumesh_engine::ScenarioOverride::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for datumesh_engine::ScenarioOverride
+pub struct datumesh_engine::Budget
+impl datumesh_engine::Budget
+pub fn datumesh_engine::Budget::charge(&mut self, u64) -> core::result::Result<(), datumesh_engine::EvalError>
+pub fn datumesh_engine::Budget::is_exhausted(&self) -> bool
+pub fn datumesh_engine::Budget::is_out_of_fuel(&self) -> bool
+pub fn datumesh_engine::Budget::limit(&self) -> u64
+pub fn datumesh_engine::Budget::new(u64) -> datumesh_engine::Budget
+pub fn datumesh_engine::Budget::remaining(&self) -> u64
+pub fn datumesh_engine::Budget::used(&self) -> u64
+impl core::fmt::Debug for datumesh_engine::Budget
+pub fn datumesh_engine::Budget::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct datumesh_engine::CheckedFigure
 pub datumesh_engine::CheckedFigure::anew: datumesh_engine::Outcome
 pub datumesh_engine::CheckedFigure::cell: datumesh_core::model::Cell
@@ -185,24 +196,11 @@ impl core::clone::Clone for datumesh_engine::CheckedFigure
 pub fn datumesh_engine::CheckedFigure::clone(&self) -> Self
 impl core::fmt::Debug for datumesh_engine::CheckedFigure
 pub fn datumesh_engine::CheckedFigure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub struct datumesh_engine::Budget
-impl datumesh_engine::Budget
-pub fn datumesh_engine::Budget::charge(&mut self, u64) -> core::result::Result<(), datumesh_engine::EvalError>
-pub fn datumesh_engine::Budget::is_exhausted(&self) -> bool
-pub fn datumesh_engine::Budget::is_out_of_fuel(&self) -> bool
-pub fn datumesh_engine::Budget::limit(&self) -> u64
-pub fn datumesh_engine::Budget::new(u64) -> datumesh_engine::Budget
-pub fn datumesh_engine::Budget::remaining(&self) -> u64
-pub fn datumesh_engine::Budget::used(&self) -> u64
-impl core::fmt::Debug for datumesh_engine::Budget
-pub fn datumesh_engine::Budget::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct datumesh_engine::Engine
 impl datumesh_engine::Engine
 pub fn datumesh_engine::Engine::builder(alloc::rcs::arc::Arc<(dyn datumesh_store::Store + core::marker::Send + core::marker::Sync)>, impl core::convert::Into<alloc::string::String>) -> datumesh_engine::EngineBuilder
-pub fn datumesh_engine::Engine::check_figures(&self, &[datumesh_core::model::Cell], core::option::Option<&str>) -> core::result::Result<alloc::vec::Vec<datumesh_engine::CheckedFigure>, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::clear_kept(&self)
 pub fn datumesh_engine::Engine::clear_memo(&self)
-pub fn datumesh_engine::Engine::figure_checker(&self, core::option::Option<&str>) -> core::result::Result<datumesh_engine::FigureChecker<'_>, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::get(&self, &datumesh_core::model::CellRef, core::option::Option<&str>) -> core::result::Result<datumesh_engine::Answer, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::get_cell(&self, &datumesh_core::model::Cell, core::option::Option<&str>) -> core::result::Result<datumesh_engine::Answer, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::get_cell_current(&self, &datumesh_core::model::Cell, &str) -> core::result::Result<datumesh_engine::Answer, datumesh_engine::EngineError>
@@ -214,6 +212,9 @@ pub fn datumesh_engine::Engine::resolve(&self, &datumesh_core::model::CellRef, c
 pub fn datumesh_engine::Engine::resolver_for(&self, &str) -> datumesh_engine::ReceiptResolver<'_>
 pub fn datumesh_engine::Engine::set_accepted_licences(&self, alloc::collections::btree::set::BTreeSet<alloc::string::String>)
 pub fn datumesh_engine::Engine::stored_version_added(&self, &str)
+impl datumesh_engine::Engine
+pub fn datumesh_engine::Engine::check_figures(&self, &[datumesh_core::model::Cell], core::option::Option<&str>) -> core::result::Result<alloc::vec::Vec<datumesh_engine::CheckedFigure>, datumesh_engine::EngineError>
+pub fn datumesh_engine::Engine::figure_checker(&self, core::option::Option<&str>) -> core::result::Result<datumesh_engine::FigureChecker<'_>, datumesh_engine::EngineError>
 impl datumesh_engine::Engine
 pub fn datumesh_engine::Engine::whatif(&self, &datumesh_core::model::CellRef, core::option::Option<&str>, &datumesh_engine::Overrides, core::option::Option<&datumesh_engine::Solve>) -> core::result::Result<datumesh_engine::ScenarioAnswer, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::whatif_many(&self, &[datumesh_core::model::CellRef], core::option::Option<&str>, &datumesh_engine::Overrides) -> core::result::Result<alloc::vec::Vec<core::result::Result<datumesh_engine::ScenarioAnswer, datumesh_engine::EngineError>>, datumesh_engine::EngineError>

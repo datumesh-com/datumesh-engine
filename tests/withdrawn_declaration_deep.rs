@@ -13,6 +13,7 @@
 //!     what a new engine on an empty store gives is the measure);
 //!   - healed: given again, all three answer again (the control);
 //!   - another licence: a declaration of ANOTHER licence withdrawn changes nothing (the control).
+//!
 //! Each on a fresh engine, a long-lived engine (told), and a long-lived engine with `memo_capacity(0)`. Every wrong answer is collected
 //! and listed at the end, as in withdrawn_declaration.rs. Public API only (`World`, `publish_licensed`, `declare`, engines).
 

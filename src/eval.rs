@@ -1772,8 +1772,9 @@ impl<'e> Req<'e> {
 
     /// Reads `slice` again as of `asof` (its name resolving to its function). With `old`
     /// (the old members' cell ids and values) it is the same when the entry is, or when the
-    /// cells and values are; without, the caller compares. `given`: at those cells, as it was read; every other input
-    /// being the same, the runtime would give them again, and a list that changed is another input that differs.
+    /// cells and values are; without, the caller compares. `given`: at those cells, as it was read, when all are
+    /// answered already: every other input being the same, the runtime would give them again, and a list that changed is
+    /// another input that differs.
     fn check_slice(
         &mut self,
         entry: &str,
@@ -1797,6 +1798,10 @@ impl<'e> Req<'e> {
         }
         let now = match self.slice_at(&name, slice.clone(), desc, spec, given, asof).map_err(fail)? {
             SliceOutcome::Ready(s) => s,
+            // Of given cells, none is evaluated for a check: the list may have changed, and an old cell that the runtime
+            // would not ask for any more must not fail the request. The function runs instead, and asks for its own; a
+            // version of the same value is kept.
+            SliceOutcome::Pending(_) if given.is_some() => return Ok(Check::Differs),
             SliceOutcome::Pending(list) => return Ok(Check::Pending(list)),
             SliceOutcome::Absent(_) => return Ok(Check::Differs),
         };

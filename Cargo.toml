@@ -24,7 +24,7 @@ sqlite = ["datumesh-store/sqlite"]
 
 [dependencies]
 datumesh-core = { version = "0.4.0", features = ["sign"] }
-datumesh-store = { version = "0.8.0", default-features = false }
+datumesh-store = { version = "0.8.2", default-features = false }
 tracing = "0.1.44"
 
 [dev-dependencies]
@@ -210,3 +210,7 @@ required-features = ["native-test"]
 [[test]]
 name = "withdrawn_declaration"
 required-features = ["native-test"]
+
+# CI on this branch only, never in a release: the store with put_computed_many and migration 23.
+[patch.crates-io]
+datumesh-store = { git = "https://github.com/datumesh-com/datumesh-store", rev = "7d77558acce139494eeaeaec2fbb09703ccc86b5" }

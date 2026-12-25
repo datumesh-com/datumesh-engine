@@ -1172,8 +1172,9 @@ impl<'e> Req<'e> {
         }
         let mut facts = self.facts(&read, names);
         count_publisher(&mut facts.lin, &f.cell, &ans.licence);
-        let judged =
-            self.judged(&ans.licence, &facts.names, facts.lin.as_ref(), &f.cell).map_err(|e| engine_error(e, &f.id))?;
+        // By the lineage the answer will carry: an asof-dependent one has none.
+        let lin = facts.lin.as_ref().filter(|_| !self.eng.asof_dependent(&f.cell.fn_hash, &f.desc));
+        let judged = self.judged(&ans.licence, &facts.names, lin, &f.cell).map_err(|e| engine_error(e, &f.id))?;
         Ok(Step::Done(Done::Value(self.kept(
             f,
             facts,
@@ -1590,8 +1591,8 @@ impl<'e> Req<'e> {
             let dependent = self.asof_dependent(f);
             self.queue_backfill(f, r, facts.lin.as_ref(), &facts.names, &licences, dependent);
         }
-        let judged =
-            self.judged(r.licence(), &facts.names, facts.lin.as_ref(), &f.cell).map_err(|e| engine_error(e, &f.id))?;
+        let lin = facts.lin.as_ref().filter(|_| !self.eng.asof_dependent(&f.cell.fn_hash, &f.desc));
+        let judged = self.judged(r.licence(), &facts.names, lin, &f.cell).map_err(|e| engine_error(e, &f.id))?;
         Ok(Step::Done(Done::Value(self.kept(
             f,
             facts,
@@ -2638,9 +2639,8 @@ impl<'e> Req<'e> {
                 self.queue_backfill(f, &p.receipt, facts.lin.as_ref(), &facts.names, &licences, how.dependent);
             }
             let r = &p.receipt;
-            let judged = self
-                .judged(r.licence(), &facts.names, facts.lin.as_ref(), &f.cell)
-                .map_err(|e| engine_error(e, &f.id))?;
+            let lin = facts.lin.as_ref().filter(|_| !how.dependent);
+            let judged = self.judged(r.licence(), &facts.names, lin, &f.cell).map_err(|e| engine_error(e, &f.id))?;
             return Ok(Arc::new(Ans {
                 id: f.id.clone(),
                 hash: r.hash().to_string(),
@@ -2667,8 +2667,8 @@ impl<'e> Req<'e> {
             return Err(EngineError::Unlicensed { cell_id: f.id.clone(), reason: rule.reason });
         };
         count_publisher(&mut facts.lin, &f.cell, &licence);
-        let judged =
-            self.judged(&licence, &facts.names, facts.lin.as_ref(), &f.cell).map_err(|e| engine_error(e, &f.id))?;
+        let lin = facts.lin.as_ref().filter(|_| !how.dependent);
+        let judged = self.judged(&licence, &facts.names, lin, &f.cell).map_err(|e| engine_error(e, &f.id))?;
         if self.scope.is_some() {
             // A scenario writes nothing: its answer is unsigned, and nothing is kept.
             return Ok(Arc::new(Ans {

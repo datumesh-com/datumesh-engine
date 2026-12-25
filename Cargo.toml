@@ -48,7 +48,7 @@ all-features = true
 
 # The integration tests use the native-test runtime: `cargo test --all-features`.
 [[test]]
-name = "random_formulas"
+name = "random_otherwise"
 required-features = ["native-test"]
 
 [[test]]

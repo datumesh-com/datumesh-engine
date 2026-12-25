@@ -31,12 +31,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install 1.99 --profile minimal && rustup default 1.99
-      - run: cargo test --all-features --locked --test random_formulas --no-run
+      - run: cargo test --all-features --locked --test random_otherwise --no-run
       - run: |
           end=$(( $(date +%s) + 3600 )); n=0; bad=0
           while [ $(date +%s) -lt $end ]; do
             n=$((n+1)); seed=$(( ${{ matrix.part }} * 1000000 + n ))
-            RF_SEED=$seed RF_WORLDS=14 RF_STEPS=60 cargo test -q --all-features --locked --test random_formulas rf1 -- --nocapture > out.txt 2>&1 || { bad=$((bad+1)); echo "BAD seed $seed"; grep -m3 -E 'WRONG|wrong|floor' out.txt; }
+            RO_SEED=$seed RO_WORLDS=14 RO_STEPS=60 cargo test -q --all-features --locked --test random_otherwise ro1_seed_11 -- --nocapture > out.txt 2>&1 || { bad=$((bad+1)); echo "BAD seed $seed"; grep -m3 -E 'WRONG|wrong|floor' out.txt; }
             grep -ohE 'visited [0-9]+' out.txt | head -1 >> visits.txt
           done
           echo "LONG part ${{ matrix.part }}: $n seeds, $bad bad, shape visited $(awk '{s+=$2} END {print s}' visits.txt) times"

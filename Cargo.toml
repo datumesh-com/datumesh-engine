@@ -210,3 +210,7 @@ required-features = ["native-test"]
 [[test]]
 name = "read_slice_at"
 required-features = ["native-test"]
+
+[[test]]
+name = "read_slice_at_leaves"
+required-features = ["native-test"]

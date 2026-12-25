@@ -17,7 +17,8 @@ question ends in an error (requires datumesh-store 0.8.3). A list that several f
 
 **Whether held figures are right** (provisional): `Engine::check_figures(cells, asof)` answers each cell twice as of one instant, as a new
 process would answer it today and worked out anew from the recorded cells and the definitions, and names the lowest figure where the
-two differ. The second way reads nothing the engine wrote. Nothing is written. New: `CheckedFigure`, `Outcome`.
+two differ. The second way reads nothing the engine wrote. Nothing is written. `figure_checker` does the same one figure at a
+time. New: `CheckedFigure`, `FigureChecker`, `Outcome`.
 
 **A slice of a computed function at given cells** (provisional, the class layer; SPEC 15.13): `Inputs::read_slice_at(fn_name,
 pattern, cells)` reads the cells the runtime names in place of the function's extent. The entry is a slice's as any other; the

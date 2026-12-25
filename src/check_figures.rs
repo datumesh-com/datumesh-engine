@@ -67,8 +67,16 @@ impl CheckedFigure {
     }
 }
 
-/// The two ways, each with what it has answered so far.
-struct Ways<'e> {
+/// How often a figure that ran out of its fuel is asked again while each time more below it is finished.
+const TRIES: usize = 10;
+/// The cells answered in the two ways at which what they hold is dropped: a check of a large home holds no more than this.
+const HELD: usize = 100_000;
+
+/// Checks held figures one after the other as of one instant ([`Engine::figure_checker`]). Provisional.
+///
+/// Each of the two ways keeps what it has answered for the next figures, so a chain is worked out once, whatever the order
+/// its links are asked in.
+pub struct FigureChecker<'e> {
     eng: &'e Engine,
     asof: String,
     today: Req<'e>,
@@ -78,8 +86,9 @@ struct Ways<'e> {
 impl Engine {
     /// Answers each of `cells` (a computed cell, its function pinned by its hash) twice as of `asof` (else now): as a new
     /// process would answer it today, and worked out anew. In the order given; each has its own fuel and work, and what one
-    /// has worked out the next ones read, in each way for itself. Nothing is written and nothing in memory is read or
-    /// changed.
+    /// has worked out the next ones read, in each way for itself. Worked out anew, a figure that runs out goes on while it gets
+    /// further, up to ten times its fuel. Nothing is written, and nothing in
+    /// memory is read or changed.
     ///
     /// **Anew trusts nothing this engine wrote.** Every computed cell, at any depth, is evaluated; no answer in memory, no
     /// computed version, no lineage check and no member-set row is read. What is read: the recorded versions (each receipt
@@ -88,19 +97,24 @@ impl Engine {
     ///
     /// The outer error is of the asof or of the store. Provisional.
     pub fn check_figures(&self, cells: &[Cell], asof: Option<&str>) -> Result<Vec<CheckedFigure>, EngineError> {
+        let mut checker = self.figure_checker(asof)?;
+        cells.iter().map(|c| checker.check(c)).collect()
+    }
+
+    /// The check of [`check_figures`](Engine::check_figures), one figure at a time, as of `asof` (else now). Provisional.
+    pub fn figure_checker(&self, asof: Option<&str>) -> Result<FigureChecker<'_>, EngineError> {
         let now = self.clock.now();
         let a = asof.unwrap_or(&now).to_string();
         lexical::check_instant(&a, "$.asof").map_err(EngineError::Invalid)?;
         self.barrier()?;
         let scope = Arc::new(Scope { anew: true, ..Scope::default() });
         let budget = Budget::with_work(self.fuel, self.work_limit);
-        let mut ways = Ways {
+        Ok(FigureChecker {
             eng: self,
             today: Req::new(self, &a, &now).with_current(asof.is_none()).apart(),
             anew: Req::scoped(self, &a, &now, scope, &budget).apart(),
             asof: a,
-        };
-        cells.iter().map(|c| ways.check(c)).collect()
+        })
     }
 
     /// The second way of [`check_figures`](Engine::check_figures) alone, so that a test can count what it reads.
@@ -113,8 +127,9 @@ impl Engine {
     }
 }
 
-impl Ways<'_> {
-    fn check(&mut self, cell: &Cell) -> Result<CheckedFigure, EngineError> {
+impl FigureChecker<'_> {
+    /// `cell` answered twice (see [`Engine::check_figures`]). The error is of the store.
+    pub fn check(&mut self, cell: &Cell) -> Result<CheckedFigure, EngineError> {
         let alike = |both: Outcome| CheckedFigure {
             cell: cell.clone(),
             today: both.clone(),
@@ -127,6 +142,10 @@ impl Ways<'_> {
         if let Err(e) = valid {
             return Ok(alike(Outcome::Refused(e)));
         }
+        if self.today.answered() + self.anew.answered() > HELD {
+            self.today.forget_answers();
+            self.anew.forget_answers();
+        }
         let mut c = self.both(cell, &desc)?;
         if c.differs() {
             c.lowest = self.lowest(cell)?.map(Box::new);
@@ -136,7 +155,20 @@ impl Ways<'_> {
 
     fn both(&mut self, cell: &Cell, desc: &Arc<FunctionDescriptor>) -> Result<CheckedFigure, EngineError> {
         let today = outcome(&mut self.today, cell, desc)?;
-        let anew = outcome(&mut self.anew, cell, desc)?;
+        let mut before = self.anew.answered();
+        // Worked out in one go it may need more than one question may take, though it was made in several: asked again it
+        // goes on from what it finished, as those did.
+        let mut anew = outcome(&mut self.anew, cell, desc)?;
+        for _ in 1..TRIES {
+            let over =
+                matches!(anew, Outcome::Refused(EngineError::BudgetExceeded { .. } | EngineError::WorkExceeded { .. }));
+            let finished = self.anew.answered();
+            if !over || finished == before {
+                break;
+            }
+            before = finished;
+            anew = outcome(&mut self.anew, cell, desc)?;
+        }
         let own_asof = self.eng.asof_dependent(&cell.fn_hash, desc);
         Ok(CheckedFigure { cell: cell.clone(), today, anew, lowest: None, own_asof })
     }

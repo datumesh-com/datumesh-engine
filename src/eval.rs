@@ -656,6 +656,18 @@ impl<'e> Req<'e> {
         }
     }
 
+    /// How many cells the request has answered.
+    pub(crate) fn answered(&self) -> usize {
+        self.done.values().map(HashMap::len).sum()
+    }
+
+    /// Drops every answer of the request, to begin afresh as of the same instant.
+    pub(crate) fn forget_answers(&mut self) {
+        self.done.clear();
+        self.slices.clear();
+        self.proved.clear();
+    }
+
     /// Drops what the request made beside its answers: a request set apart writes none of it.
     pub(crate) fn forget_made(&mut self) {
         self.fresh.clear();

@@ -372,7 +372,7 @@ mod unstored;
 mod whatif;
 
 pub use acceptance::LOCAL_DERIVATION_LICENCE;
-pub use check_figures::{CheckedFigure, Outcome};
+pub use check_figures::{CheckedFigure, FigureChecker, Outcome};
 pub use clock::{Clock, SystemClock};
 pub use engine::{
     Answer, Engine, EngineBuilder, ManifestPolicy, MemoStats, ReceiptResolver, SummaryFn, DEFAULT_DEPTH_LIMIT,

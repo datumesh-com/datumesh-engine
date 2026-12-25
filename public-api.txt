@@ -202,6 +202,7 @@ pub fn datumesh_engine::Engine::builder(alloc::rcs::arc::Arc<(dyn datumesh_store
 pub fn datumesh_engine::Engine::check_figures(&self, &[datumesh_core::model::Cell], core::option::Option<&str>) -> core::result::Result<alloc::vec::Vec<datumesh_engine::CheckedFigure>, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::clear_kept(&self)
 pub fn datumesh_engine::Engine::clear_memo(&self)
+pub fn datumesh_engine::Engine::figure_checker(&self, core::option::Option<&str>) -> core::result::Result<datumesh_engine::FigureChecker<'_>, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::get(&self, &datumesh_core::model::CellRef, core::option::Option<&str>) -> core::result::Result<datumesh_engine::Answer, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::get_cell(&self, &datumesh_core::model::Cell, core::option::Option<&str>) -> core::result::Result<datumesh_engine::Answer, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::get_cell_current(&self, &datumesh_core::model::Cell, &str) -> core::result::Result<datumesh_engine::Answer, datumesh_engine::EngineError>
@@ -245,6 +246,9 @@ pub fn datumesh_engine::EngineBuilder::summary(self, impl core::ops::function::F
 pub fn datumesh_engine::EngineBuilder::work_limit(self, u64) -> Self
 impl core::fmt::Debug for datumesh_engine::EngineBuilder
 pub fn datumesh_engine::EngineBuilder::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct datumesh_engine::FigureChecker<'e>
+impl datumesh_engine::FigureChecker<'_>
+pub fn datumesh_engine::FigureChecker<'_>::check(&mut self, &datumesh_core::model::Cell) -> core::result::Result<datumesh_engine::CheckedFigure, datumesh_engine::EngineError>
 #[non_exhaustive] pub struct datumesh_engine::FnBinding
 pub datumesh_engine::FnBinding::descriptor: alloc::rcs::arc::Arc<datumesh_core::descriptor::FunctionDescriptor>
 pub datumesh_engine::FnBinding::fn_hash: alloc::string::String

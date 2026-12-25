@@ -287,7 +287,7 @@ fn b_one_rows_account_changes_in_march() {
 ///    store, and the counter of pointer 6 for month 3's question is 0.
 #[test]
 fn c_an_old_member_no_longer_wanted_that_would_fail_is_not_run() {
-    let (w, log, mut truth) = held();
+    let (w, log, truth) = held();
     // The poison cell, and the index of month 3 now lists row 5 in both places (row 6 is no longer wanted there).
     w.publish(&w.cell(POISON, &[]), "1", &t(11, 0));
     w.publish(&w.cell(INDEX, &[("month", n(3)), ("k", n(2))]), "5", &t(11, 1));

@@ -39,6 +39,8 @@ const MAX_INSTANT: &str = "9999-12-31T23:59:59.999999Z";
 
 /// The most receipts a request stores in one transaction: what another writer waits for.
 const RECEIPTS_AT_ONCE: usize = 256;
+/// The most computed versions, or checks of them, a request stores in one transaction.
+const VERSIONS_AT_ONCE: usize = 256;
 
 /// A string just after the instant `a` and before every later instant (instants have a fixed
 /// width, so `a` followed by any character is): the exclusive end of an interval holding at
@@ -383,7 +385,6 @@ struct Fresh {
 struct Backfill {
     cell_id: String,
     tx: String,
-    asof: String,
     hash: String,
     check: (datumesh_store::Lineage, i64, String),
 }
@@ -1456,7 +1457,6 @@ impl<'e> Req<'e> {
             self.backfill.push(Backfill {
                 cell_id: f.id.clone(),
                 tx: r.tx().to_string(),
-                asof: r.asof().to_string(),
                 hash: r.hash().to_string(),
                 check,
             });
@@ -2994,37 +2994,49 @@ impl<'e> Req<'e> {
             };
             put.map_err(|e| StoreError::new("put_receipt", e))?;
         }
-        for f in self.fresh.iter().filter(|f| f.computed) {
-            let written = match &f.check {
-                Some((lineage, born, born_asof)) => {
-                    match self.eng.store.put_computed_checked(&f.cell_id, &f.tx, &f.hash, lineage, (*born, born_asof)) {
-                        Err(datumesh_store::Error::Unsupported(_)) => {
-                            self.eng.store.put_computed(&f.cell_id, &f.tx, &f.hash)
-                        }
-                        r => r,
-                    }
-                }
-                None => self.eng.store.put_computed(&f.cell_id, &f.tx, &f.hash),
-            };
-            match written {
+        // The versions, those with a check many in one transaction. Another receipt at a version's cell, tx and asof is
+        // kept: the answer stands, as a receipt in the store that is not a computed version.
+        let kept_other = |f: &Fresh| {
+            tracing::warn!(target: "datumesh_engine", cell_id = %f.cell_id, receipt = %f.hash,
+                "another computed receipt is recorded for this cell at the same tx and asof; kept that one");
+        };
+        let versions: Vec<&Fresh> = self.fresh.iter().filter(|f| f.computed).collect();
+        for f in versions.iter().copied().filter(|f| f.check.is_none()) {
+            match self.eng.store.put_computed(&f.cell_id, &f.tx, &f.hash) {
                 Ok(()) => {}
-                // Another receipt holds this (cell, tx, asof): the answer stands, as a receipt in
-                // the store that is not a computed version.
-                Err(datumesh_store::Error::Conflict { .. }) => {
-                    tracing::warn!(target: "datumesh_engine", cell_id = %f.cell_id, receipt = %f.hash,
-                        "another computed receipt is recorded for this cell at the same tx and asof; kept that one");
-                }
+                Err(datumesh_store::Error::Conflict { .. }) => kept_other(f),
                 Err(e) => return Err(StoreError::new("put_computed", e).into()),
             }
         }
-        // The checks of stored versions that have none, once each (`ON CONFLICT DO NOTHING` in the store; an
-        // older store has no checks and refuses the call).
-        for b in std::mem::take(&mut self.backfill) {
-            let (lineage, born, born_asof) = &b.check;
-            match self.eng.store.put_check_if_absent(&b.cell_id, &b.tx, &b.asof, &b.hash, lineage, (*born, born_asof)) {
-                Ok(()) | Err(datumesh_store::Error::Unsupported(_)) => {}
-                Err(e) => return Err(StoreError::new("put_check_if_absent", e).into()),
+        let checked: Vec<(&Fresh, datumesh_store::ComputedWrite<'_>)> = versions
+            .iter()
+            .filter_map(|f| {
+                let (lineage, born, born_asof) = f.check.as_ref()?;
+                let born = (*born, born_asof.as_str());
+                Some((*f, datumesh_store::ComputedWrite::new(&f.cell_id, &f.tx, &f.hash, lineage, born)))
+            })
+            .collect();
+        for chunk in checked.chunks(VERSIONS_AT_ONCE) {
+            let items: Vec<datumesh_store::ComputedWrite<'_>> = chunk.iter().map(|(_, w)| *w).collect();
+            let outcomes = self.eng.store.put_computed_many(&items).map_err(|e| StoreError::new("put_computed", e))?;
+            for (&(f, _), o) in chunk.iter().zip(outcomes) {
+                if o == datumesh_store::ComputedOutcome::Conflict {
+                    kept_other(f);
+                }
             }
+        }
+        // The checks of stored versions that have none, or one the store no longer trusts, once each: the version is there
+        // with the same receipt, so only its check is written.
+        let backfill = std::mem::take(&mut self.backfill);
+        for chunk in backfill.chunks(VERSIONS_AT_ONCE) {
+            let items: Vec<datumesh_store::ComputedWrite<'_>> = chunk
+                .iter()
+                .map(|b| {
+                    let (lineage, born, born_asof) = &b.check;
+                    datumesh_store::ComputedWrite::new(&b.cell_id, &b.tx, &b.hash, lineage, (*born, born_asof))
+                })
+                .collect();
+            self.eng.store.put_computed_many(&items).map_err(|e| StoreError::new("put_check_if_absent", e))?;
         }
         self.fresh.clear();
         self.slice_reads.clear();

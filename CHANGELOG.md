@@ -38,8 +38,9 @@ Speed: many computed cells over one stored list. No answer, receipt or error cha
 - **Fixed: an answer kept past a full memo.** A memo that filled up while a request's answers were put in started
   afresh and then kept the later answers without the way to them from their inputs, so a later change of a stored cell
   did not reach them.
-- **A request's receipts are stored together**, up to 256 in a transaction, instead of one transaction each. The order
-  is as before: every receipt, inputs first, then the versions.
+- **A request's receipts are stored together**, up to 256 in a transaction, instead of one transaction each, and so are
+  its computed versions with their checks, and the checks written for stored versions that have none (requires
+  datumesh-store 0.8.3). The order is as before: every receipt, inputs first, then the versions.
 - **Fixed: a stale total with a reader and a writer at once.** A list read while an older answer was rechecked was used
   by the evaluation that followed, whose born order number was taken after it: a member stored in between was hidden
   from the result's lineage check, and the old value was answered until the list changed again. The order number is now

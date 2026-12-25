@@ -254,7 +254,7 @@ fn s3_the_reader_met_before_the_cell_it_depends_on() {
 }
 
 /// 3. A chain deeper than the depth limit: its stored versions are made with the default limit; the scenario is asked of an engine
-/// with a limit of 40 over a chain of 150, and answers (inputs first, the walk is not a recursion); the figure is hand-worked.
+///    with a limit of 40 over a chain of 150, and answers (inputs first, the walk is not a recursion); the figure is hand-worked.
 #[test]
 fn s3_a_chain_deeper_than_the_depth_limit() {
     let w = world(ROWS);

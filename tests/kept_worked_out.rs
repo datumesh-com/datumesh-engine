@@ -4,6 +4,7 @@
 //!   - `Resolver::clear_caught_up` after a write by another process: `clear_memo`, then `memo_known_through(horizon)`;
 //!   - `Resolver::own_writes_told`, after this process's own write: `stored_version_added(cell)` for each version
 //!     (here: `World::publish` on a registered engine), then `memo_known_through(new horizon)`, WITHOUT a clear.
+//!
 //! Part H (first, written from a review by reading: they should FAIL on the tree they were written against) pins the
 //! hole in the second way. Parts A to G follow (differential: a told engine against a fresh engine).
 //!
@@ -320,7 +321,7 @@ fn h2_the_same_when_the_members_and_a1_were_dropped_for_room() {
             let w = world_of(SMALL_ROWS, None);
             let mut m = seed(&w, SMALL_ROWS, SMALL_ROWS);
             let wire = common::wire::Wire::start(&w.db().config);
-            let e = told_engine(&w, &wire, |b| tweak(b));
+            let e = told_engine(&w, &wire, tweak);
             clear_caught_up(&e, &w);
             assert_eq!(ask(&e, &w, over, 1), expect(&m, over, 1), "{name} {over:?}: A1");
             // Room is taken by other cells (each asks the list or a chain): the members' answers and A1 go.

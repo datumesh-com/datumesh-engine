@@ -526,6 +526,8 @@ pub struct Diff<'w> {
     n: usize,
     k: i64,
     log: Vec<String>,
+    /// The fresh engine of each question stores nothing for a read with a named as-of (as the mesh and local build theirs).
+    fresh_past_off: bool,
 }
 
 impl<'w> Diff<'w> {
@@ -543,7 +545,7 @@ impl<'w> Diff<'w> {
     ) -> Diff<'w> {
         let accepted: Vec<String> = accepted.iter().map(|s| s.to_string()).collect();
         let e = mk(a, told, host, &accepted, tweak);
-        Diff { a, b, e, told, host, accepted, seen: None, n: 0, k: 100, log: Vec::new() }
+        Diff { a, b, e, told, host, accepted, seen: None, n: 0, k: 100, log: Vec::new(), fresh_past_off: false }
     }
 
     /// The next transaction time of a write.
@@ -587,7 +589,15 @@ impl<'w> Diff<'w> {
     fn ask(&mut self, r: impl Fn(&World) -> CellRef, asof: Option<&str>) -> Out {
         self.catch_up();
         let got = out(self.e.get(&r(self.a), asof));
-        let fresh = mk(self.b, false, self.host, &self.accepted, |x| x.kept_lists(0));
+        let past_off = self.fresh_past_off;
+        let fresh = mk(self.b, false, self.host, &self.accepted, |x| {
+            let x = x.kept_lists(0);
+            if past_off {
+                x.store_past_reads(false)
+            } else {
+                x
+            }
+        });
         let want = out(fresh.get(&r(self.b), asof));
         assert_eq!(got, want, "{} @{asof:?}\nafter: {:#?}", "question", self.log);
         got
@@ -1030,7 +1040,11 @@ fn random_walk_over_the_events() {
         for told in [false, true] {
             let mut g = Lcg(seed_n * 7919 + told as u64);
             let (wa, wb) = pair();
-            let mut d = Diff::new(&wa, &wb, told, |b| b);
+            // Both engines are built as the mesh and local build theirs: `store_past_reads(false)`, so that a read with a named
+            // as-of (the walk asks as of days after its own clock) stores nothing, and writes no lineage check "as of" a time a
+            // later binding dated earlier would look already seen at.
+            let mut d = Diff::new(&wa, &wb, told, |b| b.store_past_reads(false));
+            d.fresh_past_off = true;
             let (mut rebinds, mut at) = (0i64, [1usize, 1, 2]);
             // As in life: the clock stands a little after the last event, so a read with no as-of is as of then, and
             // a binding is later than every read made before it.

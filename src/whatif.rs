@@ -127,6 +127,9 @@ pub struct ScenarioAnswer {
     pub not_reached: Vec<NotReached>,
 }
 
+/// What a solve gives: the requested cell's value, the varied cell with the value found for it, and the lists not reached.
+type Solved = (Scalar, Option<(Cell, Scalar)>, Vec<NotReached>);
+
 /// A list of a stored function that a scenario's figure read and that no override names, though a cell that the scenario
 /// changes belongs to it: a slice override changes the one slice it names, no other. Provisional.
 #[non_exhaustive]
@@ -572,7 +575,7 @@ impl Engine {
         now: &str,
         scope: &Arc<Scope>,
         budget: &Budget,
-    ) -> Result<(Scalar, Option<(Cell, Scalar)>, Vec<NotReached>), EngineError> {
+    ) -> Result<Solved, EngineError> {
         // The bisection is on the solve's `target`; the answer is the requested cell's value.
         let (vary, vary_desc) = self.resolve_cell(&s.vary, asof)?;
         let (solve_target, solve_desc) = self.resolve_cell(&s.target, asof)?;

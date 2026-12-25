@@ -308,6 +308,17 @@ impl core::fmt::Debug for datumesh_engine::MemoStats
 pub fn datumesh_engine::MemoStats::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for datumesh_engine::MemoStats
 impl core::marker::StructuralPartialEq for datumesh_engine::MemoStats
+#[non_exhaustive] pub struct datumesh_engine::NotReached
+pub datumesh_engine::NotReached::list: datumesh_core::slice::Slice
+pub datumesh_engine::NotReached::not_added: alloc::vec::Vec<datumesh_core::model::Cell>
+pub datumesh_engine::NotReached::not_removed: alloc::vec::Vec<datumesh_core::model::Cell>
+impl core::clone::Clone for datumesh_engine::NotReached
+pub fn datumesh_engine::NotReached::clone(&self) -> Self
+impl core::cmp::PartialEq for datumesh_engine::NotReached
+pub fn datumesh_engine::NotReached::eq(&self, &Self) -> bool
+impl core::fmt::Debug for datumesh_engine::NotReached
+pub fn datumesh_engine::NotReached::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for datumesh_engine::NotReached
 pub struct datumesh_engine::Overrides
 impl datumesh_engine::Overrides
 pub fn datumesh_engine::Overrides::is_empty(&self) -> bool
@@ -330,9 +341,21 @@ pub fn datumesh_engine::ReceiptResolver<'_>::evaluate(&self, &datumesh_core::mod
 pub fn datumesh_engine::ReceiptResolver<'_>::evaluation(&self, &datumesh_core::model::Cell, &str) -> core::option::Option<datumesh_core::verify::Evaluation>
 pub fn datumesh_engine::ReceiptResolver<'_>::manifest(&self, &str) -> core::option::Option<alloc::borrow::Cow<'_, [u8]>>
 pub fn datumesh_engine::ReceiptResolver<'_>::receipt(&self, &str) -> core::option::Option<alloc::borrow::Cow<'_, [u8]>>
+#[non_exhaustive] pub struct datumesh_engine::ReceiptTerms
+pub datumesh_engine::ReceiptTerms::licence: alloc::string::String
+pub datumesh_engine::ReceiptTerms::signer_host: alloc::string::String
+impl core::clone::Clone for datumesh_engine::ReceiptTerms
+pub fn datumesh_engine::ReceiptTerms::clone(&self) -> Self
+impl core::cmp::Eq for datumesh_engine::ReceiptTerms
+impl core::cmp::PartialEq for datumesh_engine::ReceiptTerms
+pub fn datumesh_engine::ReceiptTerms::eq(&self, &Self) -> bool
+impl core::fmt::Debug for datumesh_engine::ReceiptTerms
+pub fn datumesh_engine::ReceiptTerms::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for datumesh_engine::ReceiptTerms
 #[non_exhaustive] pub struct datumesh_engine::ScenarioAnswer
 pub datumesh_engine::ScenarioAnswer::asof: alloc::string::String
 pub datumesh_engine::ScenarioAnswer::cell: datumesh_core::model::Cell
+pub datumesh_engine::ScenarioAnswer::not_reached: alloc::vec::Vec<datumesh_engine::NotReached>
 pub datumesh_engine::ScenarioAnswer::overrides: alloc::vec::Vec<datumesh_engine::ScenarioOverride>
 pub datumesh_engine::ScenarioAnswer::solved: core::option::Option<(datumesh_core::model::Cell, datumesh_core::model::Scalar)>
 pub datumesh_engine::ScenarioAnswer::ty: datumesh_core::model::Type
@@ -413,6 +436,7 @@ pub fn datumesh_engine::Inputs::read_pinned(&mut self, &str, &str, &datumesh_cor
 pub fn datumesh_engine::Inputs::read_slice(&mut self, &str, &datumesh_engine::SlicePattern) -> core::result::Result<alloc::vec::Vec<datumesh_engine::Member>, datumesh_engine::EvalError>
 pub fn datumesh_engine::Inputs::read_slice_at(&mut self, &str, &datumesh_engine::SlicePattern, &[datumesh_core::model::Args]) -> core::result::Result<alloc::vec::Vec<datumesh_engine::Member>, datumesh_engine::EvalError>
 pub fn datumesh_engine::Inputs::read_versions(&mut self, &str, &datumesh_core::model::Args, &str, &str) -> core::result::Result<alloc::vec::Vec<datumesh_engine::Input>, datumesh_engine::EvalError>
+pub fn datumesh_engine::Inputs::receipt_terms(&mut self, &str) -> core::result::Result<core::option::Option<datumesh_engine::ReceiptTerms>, datumesh_engine::EvalError>
 pub trait datumesh_engine::Runtime: core::marker::Send + core::marker::Sync
 pub fn datumesh_engine::Runtime::asof_dependent(&self, &datumesh_core::descriptor::FunctionDescriptor) -> bool
 pub fn datumesh_engine::Runtime::evaluate(&self, &datumesh_core::descriptor::FunctionDescriptor, &datumesh_core::model::Cell, &mut dyn datumesh_engine::Inputs, &mut datumesh_engine::Budget) -> core::result::Result<datumesh_core::model::Scalar, datumesh_engine::EvalError>

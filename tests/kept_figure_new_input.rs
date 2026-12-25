@@ -194,10 +194,15 @@ fn record(w: &World, host: &str, declarations: &str) {
 
 // ------------------------------------------------------------------------------------------------------------- the harness
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 enum Ev {
     /// (function, key, value, tx)
     Put(&'static str, &'static str, &'static str, String),
+    /// A version signed ahead: (function, key, value, tx, as-of).
+    PutLate(&'static str, &'static str, &'static str, String, &'static str),
+    /// The clock moved.
+    Clock(&'static str),
     /// The same under the restricted licence.
     PutLicensed(&'static str, &'static str, &'static str, String),
     /// The declaration of `T14` is closed (recorded now, the clock moved past the close).
@@ -210,6 +215,10 @@ fn apply(w: &World, ev: &Ev) {
         Ev::Put(f, k, v, tx) => {
             w.publish(&cell(f, k), v, tx);
         }
+        Ev::PutLate(f, k, v, tx, asof) => {
+            w.publish_late(&cell(f, k), v, tx, asof);
+        }
+        Ev::Clock(at) => w.clock.set(at),
         Ev::PutLicensed(f, k, v, tx) => {
             w.publish_licensed(&cell(f, k), v, tx, R1);
         }
@@ -220,10 +229,13 @@ fn apply(w: &World, ev: &Ev) {
     }
 }
 
+#[allow(dead_code)]
 enum Step {
     Put(&'static str, &'static str, &'static str),
-    /// At a given tx (a version signed ahead).
-    PutAt(&'static str, &'static str, &'static str, &'static str),
+    /// A version signed ahead: its tx in order, its as-of ahead (the store wants a tx later than the cell's last).
+    PutLate(&'static str, &'static str, &'static str, &'static str),
+    /// The clock moved to an instant.
+    Clock(&'static str),
     PutLicensed(&'static str, &'static str, &'static str),
     Close,
     Ask,
@@ -267,7 +279,11 @@ fn run_case(label: &str, top: &str, steps: &[Step], asof: Option<&str>, setup: &
                 k += 1;
                 Some(Ev::Put(f, key, v, tx_of(k)))
             }
-            Step::PutAt(f, key, v, tx) => Some(Ev::Put(f, key, v, tx.to_string())),
+            Step::PutLate(f, key, v, asof) => {
+                k += 1;
+                Some(Ev::PutLate(f, key, v, tx_of(k), asof))
+            }
+            Step::Clock(at) => Some(Ev::Clock(at)),
             Step::PutLicensed(f, key, v) => {
                 k += 1;
                 Some(Ev::PutLicensed(f, key, v, tx_of(k)))
@@ -441,9 +457,12 @@ fn k13_a_past_asof_and_a_version_signed_ahead() {
         Ask,
         Put(SA, "1", "2"),
         Ask,
-        PutAt(SC, "1", "777", "2027-03-01T00:00:00.000000Z"),
+        PutLate(SC, "1", "777", "2027-03-01T00:00:00.000000Z"),
         Ask,
         Put(SC, "1", "99"),
+        Ask,
+        // The clock past the as-of it was signed for: the answer again equals an empty store's.
+        Clock("2027-06-01T00:00:00.000000Z"),
         Ask,
     ];
     finish(run_case("13, signed ahead", T1, &steps, None, &nothing));
@@ -467,23 +486,96 @@ fn k14_the_new_input_from_another_publisher() {
     finish(run_case("14", T14, &steps, None, &nothing));
 }
 
-/// 14b. A restricted input on the new way, the licence closed later: refused, not served under the old receipt.
+/// 14b. A restricted input on the new way, the licence closed later. When the branch moves the inputs' licence changes (open to
+/// restricted), so the old receipt is NOT kept: a new one is signed under R1 while the entry is open, and closing changes nothing for what was
+/// issued while it was open (SPEC 8.5, 9.2). An empty store signs only after the close and refuses. Asserted on the receipt itself: after the
+/// move its licence is R1, it cites a and x, its `issued` is before the close, its hash is not the first one's; after the close all four engines
+/// answer that same receipt; the control (moved to x before anything was asked, asked before the close) also answers; a figure first asked after
+/// the close is refused; and x given another value after the close is refused, never 10.
 #[test]
 fn k14b_a_restricted_input_on_the_new_way_with_the_licence_closed_later() {
-    use Step::*;
-    let declare = |w: &World| w.declare(CALC, &declaring(T14));
-    let steps = vec![
-        Put(SA, "1", "1"),
-        Put(SB, "1", "10"),
-        PutLicensed(SX, "1", "10"),
-        Ask,
-        Put(SA, "1", "2"),
-        Ask,
-        Close,
-        Ask,
-        Ask,
-    ];
-    finish(run_case("14b", T14, &steps, None, &declare));
+    let cell = |w: &World, f: &str| w.cell(f, &[(karg(f).as_str(), num("1"))]);
+    let build = || {
+        let w = world();
+        w.declare(CALC, &declaring(T14));
+        w
+    };
+    let engines = |w: &World| {
+        [
+            ("a fresh engine", w.engine()),
+            ("a long-lived engine", w.engine()),
+            ("the memo-0 engine", w.engine_with(|b| b.memo_capacity(0))),
+        ]
+    };
+    let mut wrong = Vec::new();
+    // The main world: asked on the old way, moved, closed.
+    let w = build();
+    let long = w.engine();
+    w.publish(&cell(&w, SA), "1", &tx_of(1));
+    w.publish(&cell(&w, SB), "10", &tx_of(2));
+    let hx = w.publish_licensed(&cell(&w, SX), "10", &tx_of(3), R1);
+    let first = long.get(&w.cellref(T14, &[]), None).unwrap();
+    let h1 = receipt_of(&first).hash().to_string();
+    let ha = w.publish(&cell(&w, SA), "2", &tx_of(4));
+    let moved = long.get(&w.cellref(T14, &[]), None).unwrap();
+    let r = receipt_of(&moved);
+    eprintln!(
+        "kept_new_input: 14b: after the move: licence {}, inputs {:?}, issued {}",
+        r.licence(),
+        r.inputs(),
+        r.issued()
+    );
+    if r.licence() != R1 {
+        wrong.push(format!("after the move the receipt's licence is {}, want {R1}", r.licence()));
+    }
+    if !(r.inputs().contains(&ha) && r.inputs().contains(&hx)) {
+        wrong.push(format!("after the move the receipt cites {:?}, want a ({ha}) and x ({hx})", r.inputs()));
+    }
+    if r.issued() >= T_CLOSE {
+        wrong.push(format!("issued {} is not before the close {T_CLOSE}", r.issued()));
+    }
+    if r.hash() == h1 {
+        wrong.push("after the move the receipt is the first one's: the old receipt was kept".into());
+    }
+    let moved_bytes = bytes_of(&moved);
+    apply(&w, &Ev::Close);
+    let mut all: Vec<(&str, Arc<Engine>)> = engines(&w).into_iter().collect();
+    all.push(("the first engine", long.clone()));
+    for (who, e) in &all {
+        match e.get(&w.cellref(T14, &[]), None) {
+            Ok(a @ Answer::Receipt(_)) if bytes_of(&a) == moved_bytes => {}
+            other => wrong.push(format!(
+                "after the close {who} gives {other:?}, want the receipt issued while the entry was open"
+            )),
+        }
+    }
+    // x gets another value after the close: refused, never 10.
+    w.publish_licensed(&cell(&w, SX), "99", &tx_of(5), R1);
+    for (who, e) in engines(&w) {
+        match e.get(&w.cellref(T14, &[]), None) {
+            Err(EngineError::Unlicensed { .. }) => {}
+            other => wrong.push(format!("after x changed {who} gives {other:?}, want refused, never 10")),
+        }
+    }
+    // The control: moved to x before anything was asked, asked before the close: answers; first asked after the close: refused.
+    let c = build();
+    c.publish(&cell(&c, SA), "2", &tx_of(1));
+    c.publish(&cell(&c, SB), "10", &tx_of(2));
+    c.publish_licensed(&cell(&c, SX), "10", &tx_of(3), R1);
+    let before = state(&c.engine(), &c, T14, None);
+    if before != "answered 10" {
+        wrong.push(format!("the control, asked before the close, gives {before}"));
+    }
+    let d = build();
+    d.publish(&cell(&d, SA), "2", &tx_of(1));
+    d.publish(&cell(&d, SB), "10", &tx_of(2));
+    d.publish_licensed(&cell(&d, SX), "10", &tx_of(3), R1);
+    apply(&d, &Ev::Close);
+    let after = state(&d.engine(), &d, T14, None);
+    if !after.starts_with("refused") {
+        wrong.push(format!("a figure first asked after the close gives {after}, want refused"));
+    }
+    finish(wrong);
 }
 
 /// 15. A second fault of the same family: e faults while a = bad; d = otherwise(e, b); p = d; q = p. a bad (0), b 10: q = 10; then a good:
@@ -602,7 +694,7 @@ fn run_expr(e: &Expr, i: &mut dyn Inputs) -> Result<Scalar, EvalError> {
             }
         }
         Expr::Oth(x, y) => match run_expr(x, i) {
-            Err(EvalError::InputNotCovered { .. }) | Err(EvalError::Fault(_)) => run_expr(y, i),
+            Err(EvalError::Fault(_)) => run_expr(y, i),
             other => other,
         },
         Expr::Add(x, y) => Ok(add(&run_expr(x, i)?, &run_expr(y, i)?)),
@@ -614,16 +706,25 @@ struct Truth {
     l: Vec<[i64; 3]>,
 }
 
-/// The value an expression has, from the recorded values alone: the oracle (None: not covered).
-fn oracle(e: &Expr, t: &Truth, figs: &[Expr]) -> Option<i64> {
+/// Why an expression has no value: a FAULT (an `otherwise` catches it) or a stored cell never recorded (the whole question is not covered:
+/// no `otherwise` catches it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Bad {
+    Fault,
+    NotCovered,
+}
+
+/// The value an expression has, from the recorded values alone: the oracle.
+fn oracle(e: &Expr, t: &Truth, figs: &[Expr]) -> Result<i64, Bad> {
     match e {
-        Expr::Lit(n) => Some(*n),
-        Expr::Rd(k) => t.s[*k],
-        Expr::Lst(k) => Some(t.l[*k].iter().sum()),
+        Expr::Lit(n) => Ok(*n),
+        Expr::Rd(k) => t.s[*k].ok_or(Bad::NotCovered),
+        Expr::Lst(k) => Ok(t.l[*k].iter().sum()),
         Expr::Fig(k) => oracle(&figs[*k], t, figs),
         Expr::Faulty(k) => match t.s[*k] {
-            Some(0) | None => None,
-            Some(_) => Some(1),
+            None => Err(Bad::NotCovered),
+            Some(0) => Err(Bad::Fault),
+            Some(_) => Ok(1),
         },
         Expr::If(c, a, b) => {
             if oracle(c, t, figs)? == 1 {
@@ -632,8 +733,11 @@ fn oracle(e: &Expr, t: &Truth, figs: &[Expr]) -> Option<i64> {
                 oracle(b, t, figs)
             }
         }
-        Expr::Oth(x, y) => oracle(x, t, figs).or_else(|| oracle(y, t, figs)),
-        Expr::Add(x, y) => Some(oracle(x, t, figs)? + oracle(y, t, figs)?),
+        Expr::Oth(x, y) => match oracle(x, t, figs) {
+            Err(Bad::Fault) => oracle(y, t, figs),
+            other => other,
+        },
+        Expr::Add(x, y) => Ok(oracle(x, t, figs)? + oracle(y, t, figs)?),
     }
 }
 
@@ -654,9 +758,11 @@ fn k_random_walk_against_the_recorded_values() {
     let steps: usize = std::env::var("KFNI_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(80);
     eprintln!("kept_new_input: random walk: seed {seed}, {steps} steps");
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    // g0 to g3 random; g4 = otherwise(a figure that can fault, a stored value); g5 = g4 and g6 = g5 sit two levels above it.
-    let mut figs: Vec<Expr> = (0..4).map(|k| gen(&mut r, 3, k)).collect();
-    figs.push(Expr::Oth(Box::new(Expr::Faulty(r.below(NS))), Box::new(Expr::Rd(r.below(NS)))));
+    // g0 to g2 random; g3 is a figure that itself faults (while a stored cell is 0); g4 = otherwise(g3, a stored value), so a fault crosses
+    // from one figure to another; g5 = g4 and g6 = g5 sit two levels above it.
+    let mut figs: Vec<Expr> = (0..3).map(|k| gen(&mut r, 3, k)).collect();
+    figs.push(Expr::Faulty(r.below(NS)));
+    figs.push(Expr::Oth(Box::new(Expr::Fig(3)), Box::new(Expr::Rd(r.below(NS)))));
     figs.push(Expr::Fig(4));
     figs.push(Expr::Fig(5));
     let mut w = World::new();
@@ -712,7 +818,7 @@ fn k_random_walk_against_the_recorded_values() {
         } else {
             // Some rounds ask only the top of the three above the one that can fault.
             let f = if r.below(3) == 0 { NF - 1 } else { r.below(NF) };
-            let want = oracle(&figs[f], &truth, &figs);
+            let want = oracle(&figs[f], &truth, &figs).ok();
             let gots = [
                 ("fresh", outcome(&w.engine(), &w, f)),
                 ("long-lived", outcome(&long, &w, f)),

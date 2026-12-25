@@ -48,6 +48,10 @@ all-features = true
 
 # The integration tests use the native-test runtime: `cargo test --all-features`.
 [[test]]
+name = "checks_moved_together"
+required-features = ["native-test"]
+
+[[test]]
 name = "stored"
 required-features = ["native-test"]
 

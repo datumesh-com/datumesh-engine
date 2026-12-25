@@ -242,3 +242,11 @@ required-features = ["native-test"]
 [[test]]
 name = "restricted_lineage"
 required-features = ["native-test"]
+
+[[test]]
+name = "whatif_order"
+required-features = ["native-test"]
+
+[[test]]
+name = "whatif_many"
+required-features = ["native-test"]

@@ -8,6 +8,14 @@ All notable changes to `datumesh-engine`.
 pattern, cells)` reads the cells the runtime names in place of the function's extent. The entry is a slice's as any other; the
 manifest of such a read is always stored, since no extent gives its members again. A provided method: no implementer changes.
 
+**Several figures under one change** (provisional; SPEC 5.9): `Engine::whatif_many(cells, asof, overrides)` gives the scenario of
+each cell in the order asked, each with its own error and its own fuel. What they share is evaluated once. One that ran out of
+fuel is asked once more after the others. As a scenario, it writes nothing.
+
+**A scenario no longer lists what its change cannot reach.** Before a what-if evaluates its cell, it puts the cells the change
+can reach in order, from the receipts. It listed the members of every slice those receipts cite, once for each receipt; now it
+lists no slice of a function that reaches no override (a stored one never does), and any other once. No answer changes.
+
 Speed: many computed cells over one stored list. No answer, receipt or error changes; no store change. One new method.
 
 - **`Budget::is_out_of_fuel`** tells a runtime whether the fuel is what ran out, and not the work: `EvalError::BudgetExceeded`

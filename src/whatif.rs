@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datumesh_core::{lexical, Arg, Cell, CellRef, FunctionDescriptor, Scalar, Type};
+use datumesh_core::{lexical, Arg, Cell, CellRef, Error as CoreError, ErrorCode, FunctionDescriptor, Scalar, Type};
 
 use crate::check::{check_args, check_no_slice};
 use crate::engine::{Engine, STORED};
@@ -238,6 +238,56 @@ impl Engine {
         Ok(ScenarioAnswer { cell: target, ty, value, asof: a, overrides: list, solved })
     }
 
+    /// The values of several `cells` as of one `asof` (else now), under one set of `overrides`: the scenario of each, as
+    /// [`whatif`](Engine::whatif) gives it, in the order asked. One cell's error is its own; the outer error is of the
+    /// asof or of the overrides.
+    ///
+    /// What one of them evaluates, the others read: a cell is evaluated once. Each has the request's fuel and work for
+    /// itself, and a shared cell is charged to the first that needs it. So that a cell's place in the list does not
+    /// decide whether it is answered, one that ran out is asked once more after the others, when what they and it have
+    /// finished is held. The caller bounds how many there are.
+    ///
+    /// `asof` is one for all: a cell reference with an asof of its own is refused ([`EngineError::Invalid`]). There is no
+    /// solve. Nothing is written, as by `whatif`. Provisional.
+    pub fn whatif_many(
+        &self,
+        cells: &[CellRef],
+        asof: Option<&str>,
+        overrides: &Overrides,
+    ) -> Result<Vec<Result<ScenarioAnswer, EngineError>>, EngineError> {
+        let now = self.clock.now();
+        let a = asof.unwrap_or(&now).to_string();
+        lexical::check_instant(&a, "$.asof").map_err(EngineError::Invalid)?;
+        if overrides.len() > MAX_OVERRIDES {
+            return Err(EngineError::Override("E_CANON_LIMIT".into()));
+        }
+        let (scope, list) = self.build_scope(overrides, &a)?;
+        let mut req = Req::scoped(self, &a, &now, Arc::new(scope), &Budget::with_work(self.fuel, self.work_limit));
+        let mut ask = |cell: &CellRef| -> Result<ScenarioAnswer, EngineError> {
+            if cell.asof.is_some() {
+                let e = CoreError::new(ErrorCode::Schema, "$.asof", "one asof for all the cells of a scenario");
+                return Err(EngineError::Invalid(e));
+            }
+            check_no_slice(&cell.args)?;
+            let Some((fn_hash, desc)) = self.function_as_of(&cell.ns, &cell.fn_name, &a)? else {
+                return Err(EngineError::NotCovered { fault: None });
+            };
+            let target = cell.resolve(&fn_hash).map_err(EngineError::Invalid)?;
+            check_args(&target, &desc).map_err(EngineError::Invalid)?;
+            req.renew_budget();
+            let value = scoped_value(&mut req, &target, &desc)?;
+            let ty = desc.signature.returns.ty;
+            Ok(ScenarioAnswer { cell: target, ty, value, asof: a.clone(), overrides: list.clone(), solved: None })
+        };
+        let mut answers: Vec<_> = cells.iter().map(&mut ask).collect();
+        for (cell, answer) in cells.iter().zip(&mut answers) {
+            if matches!(answer, Err(EngineError::BudgetExceeded { .. } | EngineError::WorkExceeded { .. })) {
+                *answer = ask(cell);
+            }
+        }
+        Ok(answers)
+    }
+
     /// The function `<ns>/<fn_name>` means as of `asof`: its hash and descriptor, or none when
     /// the name is unbound or has no descriptor.
     fn function_as_of(
@@ -436,15 +486,7 @@ impl Engine {
         scope: &Arc<Scope>,
         budget: &Budget,
     ) -> Result<Scalar, EngineError> {
-        if let Some((_, v)) = scope.values.get(&target.id()) {
-            return Ok(v.clone());
-        }
-        let mut req = Req::scoped(self, asof, now, scope.clone(), budget);
-        match req.scope_run(target.clone(), desc.clone())? {
-            Done::Value(a) => Ok(a.value.clone()),
-            Done::Fault(f) => Err(EngineError::NotCovered { fault: Some(f.fault) }),
-            Done::NotCovered | Done::Unsigned(..) | Done::Withdrawn(_) => Err(EngineError::NotCovered { fault: None }),
-        }
+        scoped_value(&mut Req::scoped(self, asof, now, scope.clone(), budget), target, desc)
     }
 
     /// The solve of [`Engine::whatif`] (E2): bisection of `target - equals` over `vary`. Out of
@@ -586,6 +628,19 @@ fn decimal15(x: f64) -> Option<String> {
         out.push_str(digits);
     }
     (out.len() <= 128).then_some(out)
+}
+
+/// The value of `target` in the scope and as of the asof of `req`: the override's when it is overridden, else what the
+/// scenario evaluation gives.
+fn scoped_value(req: &mut Req<'_>, target: &Cell, desc: &Arc<FunctionDescriptor>) -> Result<Scalar, EngineError> {
+    if let Some((_, v)) = req.overridden(&target.id()) {
+        return Ok(v);
+    }
+    match req.scope_run(target.clone(), desc.clone())? {
+        Done::Value(a) => Ok(a.value.clone()),
+        Done::Fault(f) => Err(EngineError::NotCovered { fault: Some(f.fault) }),
+        Done::NotCovered | Done::Unsigned(..) | Done::Withdrawn(_) => Err(EngineError::NotCovered { fault: None }),
+    }
 }
 
 #[cfg(test)]

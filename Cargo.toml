@@ -278,3 +278,7 @@ required-features = ["native-test"]
 [[test]]
 name = "random_otherwise"
 required-features = ["native-test"]
+
+[[test]]
+name = "whatif_not_reached"
+required-features = ["native-test"]

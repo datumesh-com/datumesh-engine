@@ -30,8 +30,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal && rustup default ${{ matrix.toolchain }}
-      - run: cargo test --all-features --locked
-      - run: cargo test --locked # default features: the library's own tests and doc tests
+      - run: cargo test --all-features --locked --no-fail-fast
+      - run: cargo test --locked --no-fail-fast # default features: the library's own tests and doc tests
 
   lint:
     runs-on: ubuntu-latest

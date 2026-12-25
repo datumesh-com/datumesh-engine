@@ -26,6 +26,11 @@ Speed: many computed cells over one stored list. No answer, receipt or error cha
   memo's limit in entries now drops them so too, instead of starting afresh. Two answers that read the same list over a
   computed function share it, and its members are indexed once. The parsed receipts cached take at most a quarter of
   the limit more.
+- **Fixed: a version signed ahead was missed two steps up.** A stored computed version is trusted by its lineage check
+  while nothing was stored since. A version stored before it whose receipt answers only later (an as-of after its
+  recording) moves nothing when its time comes, and a figure two or more computed steps above it kept the old value. No
+  check is written, nor moved, for an answer known to hold only until a later time: later reads walk its inputs. Checks
+  written by earlier releases stay as they are.
 - **Fixed: an answer kept past a full memo.** A memo that filled up while a request's answers were put in started
   afresh and then kept the later answers without the way to them from their inputs, so a later change of a stored cell
   did not reach them.

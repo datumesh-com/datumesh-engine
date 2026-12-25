@@ -34,6 +34,9 @@ use crate::whatif::{scoped_hash, Scope};
 /// The earliest instant: the asof and tx of a computed receipt with no inputs.
 pub(crate) const MIN_INSTANT: &str = "0001-01-01T00:00:00.000000Z";
 
+/// The latest instant.
+const MAX_INSTANT: &str = "9999-12-31T23:59:59.999999Z";
+
 /// A string just after the instant `a` and before every later instant (instants have a fixed
 /// width, so `a` followed by any character is): the exclusive end of an interval holding at
 /// `a` only.
@@ -235,6 +238,8 @@ pub(crate) struct Stands {
     names: Arc<Names>,
     /// The order number the reading began at: every version at or below it was seen.
     pub(crate) born: i64,
+    /// The latest validation of those hosts' key documents when it was read.
+    host_at: String,
 }
 
 impl SliceRead {
@@ -1500,8 +1505,11 @@ impl<'e> Req<'e> {
         }
         let facts = self.facts(&read, names);
         let r = &cand.receipt;
-        self.record_checked(f, r)?;
-        if f.unchecked {
+        let until = self.holds_until(f, &facts.hi, facts.lin.as_ref(), &facts.names)?;
+        if !until {
+            self.record_checked(f, r)?;
+        }
+        if f.unchecked && !until {
             let licences = self.licences(&read)?;
             let dependent = self.asof_dependent(f);
             self.queue_backfill(f, r, facts.lin.as_ref(), &facts.names, &licences, dependent);
@@ -1970,17 +1978,8 @@ impl<'e> Req<'e> {
         if names.keys().any(|(_, at)| at.is_some()) {
             return Ok(None);
         }
-        for f in &lin.fns {
-            let Some(((name, _), _)) = names.iter().find(|(_, h)| *h == f) else { return Ok(None) };
-            let Some(desc) = self.eng.descriptor_of(f).map_err(eng_eval)? else { return Ok(None) };
-            if desc.signature.args.is_empty() {
-                return Ok(None);
-            }
-            let open: SlicePattern = desc.signature.args.keys().map(|k| (k.clone(), Pattern::Open)).collect();
-            let all = cells_slice(name, f, &desc, &open).map_err(EvalError::InvalidInput)?;
-            if self.eng.store.slice_changed_after(&all, asof).map_err(store_err("slice_changed_after"))? {
-                return Ok(None);
-            }
+        if self.changes_later(&lin, &names, asof)? {
+            return Ok(None);
         }
         // A key document counts for the licences of what was read and of what was computed (its declarations).
         let mut hosts = lin.hosts.clone();
@@ -1993,7 +1992,54 @@ impl<'e> Req<'e> {
             hosts: hosts.into_iter().collect(),
             input_licences: Vec::new(),
         };
-        Ok(Some(Stands { lineage, lin, names, born }))
+        let host_at = match self.eng.store.high_water(&lineage, None) {
+            // A document validated after the asof may have changed while the members were read.
+            Ok(hw) if hw.host_at.as_str() <= asof => hw.host_at,
+            Ok(_) | Err(datumesh_store::Error::Unsupported(_)) => return Ok(None),
+            Err(e) => return Err(store_err("high_water")(e)),
+        };
+        Ok(Some(Stands { lineage, lin, names, born, host_at }))
+    }
+
+    /// Whether a version already stored of a function of the lineage `lin` (its names in `names`) answers only after
+    /// `asof` (signed ahead, or a later one than a past asof): what rests on it may change with no version stored since.
+    /// One statement for each function; true when a function cannot be asked.
+    fn changes_later(&self, lin: &Lin, names: &Names, asof: &str) -> Result<bool, EvalError> {
+        for f in &lin.fns {
+            let Some(((name, _), _)) = names.iter().find(|(_, h)| *h == f) else { return Ok(true) };
+            let Some(desc) = self.eng.descriptor_of(f).map_err(eng_eval)? else { return Ok(true) };
+            let all = if desc.signature.args.is_empty() {
+                // One cell: its versions.
+                versions_slice(&cell_named(name, f.clone(), &Args::new()), MIN_INSTANT, MAX_INSTANT)
+            } else {
+                let open: SlicePattern = desc.signature.args.keys().map(|k| (k.clone(), Pattern::Open)).collect();
+                cells_slice(name, f, &desc, &open)
+            }
+            .map_err(EvalError::InvalidInput)?;
+            if self.eng.store.slice_changed_after(&all, asof).map_err(store_err("slice_changed_after"))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the answer of frame `f` is known to hold only until a later time (`hi`): a lineage check sees what is
+    /// stored after it, not a version stored before it that answers later, so none is written nor moved, and later reads
+    /// walk. An engine without a memo does not follow `hi` and asks the store, where a check would be written.
+    fn holds_until(
+        &self,
+        f: &Frame,
+        hi: &Option<String>,
+        lin: Option<&Lin>,
+        names: &Names,
+    ) -> Result<bool, EngineError> {
+        if hi.is_some() || self.eng.memo.enabled() {
+            return Ok(hi.is_some());
+        }
+        match (lin, f.seq0) {
+            (Some(lin), Some(_)) => self.changes_later(lin, names, &f.asof).map_err(|e| engine_error(e, &f.id)),
+            _ => Ok(false),
+        }
     }
 
     /// Whether the kept list `s` over a computed function is still the slice as of `asof`, its own or later: its names
@@ -2013,7 +2059,7 @@ impl<'e> Req<'e> {
             self.eng.memo.forget_list(s.slice.id(), s);
             return Ok(false);
         }
-        Ok(hw.host_at.as_str() <= s.asof.as_str())
+        Ok(hw.host_at == st.host_at)
     }
 
     /// The list kept of `slice` by an earlier request, when it is the slice as of `asof`: it was read as of `asof` or
@@ -2432,8 +2478,10 @@ impl<'e> Req<'e> {
         if let Some(p) = existing {
             // The stored version stands for this answer: its check is moved as a recheck's is.
             if cand.as_ref().is_some_and(|c| c.receipt.hash() == p.receipt.hash()) {
-                self.record_checked(f, &p.receipt)?;
-                self.queue_backfill(f, &p.receipt, facts.lin.as_ref(), &facts.names, &licences, how.dependent);
+                if !self.holds_until(f, &facts.hi, facts.lin.as_ref(), &facts.names)? {
+                    self.record_checked(f, &p.receipt)?;
+                    self.queue_backfill(f, &p.receipt, facts.lin.as_ref(), &facts.names, &licences, how.dependent);
+                }
             }
             let r = &p.receipt;
             return Ok(Arc::new(Ans {
@@ -2504,7 +2552,12 @@ impl<'e> Req<'e> {
                 self.slice_reads.insert(s.entry.clone(), s.clone());
             }
         }
-        let check = Self::check_for(f, facts.lin.as_ref(), &facts.names, &licences, how.dependent, false);
+        let written = how.computed && !how.dependent && !self.stores_nothing();
+        let check = if written && !self.holds_until(f, &facts.hi, facts.lin.as_ref(), &facts.names)? {
+            Self::check_for(f, facts.lin.as_ref(), &facts.names, &licences, how.dependent, false)
+        } else {
+            None
+        };
         self.fresh.push(Fresh {
             cell_id: f.id.clone(),
             tx: tx.clone(),

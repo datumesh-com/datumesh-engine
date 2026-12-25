@@ -81,6 +81,8 @@ pub(crate) struct Ans {
     /// The inputs this answer rests on, with the receipt and value each gave (for a version
     /// kept or validated across a change, the inputs as of then, not its receipt's).
     pub(crate) inputs: Vec<Use>,
+    /// The ids of the cells read that faulted, whose faults the runtime caught.
+    pub(crate) caught: Vec<String>,
     /// Whether the memo may keep it: not when its value rests on a fault a runtime caught
     /// (which no receipt lists), or on such an answer.
     pub(crate) memo: bool,
@@ -179,6 +181,7 @@ impl Ans {
 pub(crate) struct FaultAns {
     /// The cell id.
     pub(crate) id: String,
+    pub(crate) cell: Cell,
     pub(crate) fault: Fault,
     /// The instant the fault holds from: the latest of what the evaluation read and relied
     /// on (as of the asof, for an asof-dependent fault).
@@ -510,6 +513,8 @@ pub(crate) struct Req<'e> {
     closures: HashMap<String, Arc<HashSet<String>>>,
     /// A current read (CONTRACT-guard-patch G10): stores as one, whatever its asof.
     current: bool,
+    /// Reads nothing kept in memory by other requests, and writes nothing ([`Req::apart`]).
+    apart: bool,
     /// The order number horizon of the store, taken once for the request (see [`Frame::seq0`]): taken
     /// before any frame reads, it is at or below every frame's reads, so a check against it is conservative.
     horizon: Option<Option<i64>>,
@@ -634,6 +639,33 @@ fn store_err(op: &'static str) -> impl Fn(datumesh_store::Error) -> EvalError {
 }
 
 impl<'e> Req<'e> {
+    /// Sets the request apart from the engine's memory: it reads no answer or list kept from other requests and keeps none,
+    /// and it writes nothing, whatever it finds ([`Engine::check_figures`](crate::Engine::check_figures)).
+    pub(crate) fn apart(mut self) -> Self {
+        self.apart = true;
+        self.through = None;
+        self
+    }
+
+    /// The answer of `cell` in a request set apart.
+    pub(crate) fn answer_apart(&mut self, cell: &Cell, desc: &Arc<FunctionDescriptor>) -> Result<Done, EngineError> {
+        let (id, asof) = (cell.id(), self.asof.clone());
+        match self.lookup(cell, &id, desc.clone(), &asof).map_err(|e| engine_error(e, &id))? {
+            Lookup::Ready(d) => Ok(d),
+            Lookup::Eval(desc) => self.run(cell.clone(), desc, false),
+        }
+    }
+
+    /// Drops what the request made beside its answers: a request set apart writes none of it.
+    pub(crate) fn forget_made(&mut self) {
+        self.fresh.clear();
+        self.backfill.clear();
+        self.moves.clear();
+        self.slice_reads.clear();
+        self.learned.clear();
+        self.companions.clear();
+    }
+
     /// Marks the request a current read (CONTRACT-guard-patch G10): it stores as one, whatever its
     /// asof against `issued`.
     pub(crate) fn with_current(mut self, current: bool) -> Self {
@@ -661,6 +693,7 @@ impl<'e> Req<'e> {
             scope: None,
             closures: HashMap::new(),
             current: false,
+            apart: false,
             horizon: None,
             horizon_first: false,
             to_keep: Vec::new(),
@@ -695,6 +728,9 @@ impl<'e> Req<'e> {
     /// [`dependent`](Req::dependent), for every cell of the function `fn_name`.
     fn reaches(&mut self, fn_name: &str, desc: &FunctionDescriptor) -> Result<bool, EvalError> {
         let Some(scope) = self.scope.clone() else { return Ok(false) };
+        if scope.anew {
+            return Ok(desc.lang != STORED);
+        }
         if desc.lang == STORED || scope.affected.is_empty() {
             return Ok(false);
         }
@@ -745,6 +781,7 @@ impl<'e> Req<'e> {
             names: Arc::new(Names::new()),
             cell: cell.clone(),
             inputs: Vec::new(),
+            caught: Vec::new(),
             memo: false,
             lin: None,
             judged: None,
@@ -804,7 +841,7 @@ impl<'e> Req<'e> {
         }
     }
 
-    fn done_at(&self, asof: &str, id: &str) -> Option<&Done> {
+    pub(crate) fn done_at(&self, asof: &str, id: &str) -> Option<&Done> {
         self.done.get(asof).and_then(|m| m.get(id))
     }
 
@@ -827,7 +864,8 @@ impl<'e> Req<'e> {
         if self.dependent(cell, &desc)? {
             return Ok(Lookup::Eval(desc));
         }
-        if let Some(d) = self.memo_done(id, asof)? {
+        let kept = if self.apart { None } else { self.memo_done(id, asof)? };
+        if let Some(d) = kept {
             if let Done::Value(a) = &d {
                 self.from_memo.insert(a.hash.clone());
             }
@@ -913,7 +951,11 @@ impl<'e> Req<'e> {
             let w = parse_withdrawal(&v.receipt_hash, &bytes).map_err(EvalError::Store)?;
             return Ok(Done::Withdrawn(Arc::new(w)));
         }
-        let p = self.eng.parsed(&v.receipt_hash, &bytes).map_err(EvalError::Store)?;
+        let p = match self.apart {
+            // Hashed again: the parsed receipts are found by hash alone.
+            true => Arc::new(parse_stored(&v.receipt_hash, &bytes).map_err(EvalError::Store)?),
+            false => self.eng.parsed(&v.receipt_hash, &bytes).map_err(EvalError::Store)?,
+        };
         // The version answers from its asof (never earlier than its tx) until a version later
         // by tx answers: from that one's asof. Only the memo needs to know.
         // The memo's bound: the first version the store recorded after this one (one row, G9), from
@@ -940,6 +982,7 @@ impl<'e> Req<'e> {
             names: Arc::new(Names::new()),
             cell: cell.clone(),
             inputs: Vec::new(),
+            caught: Vec::new(),
             memo: true,
             lin: Some(Lin { fns: BTreeSet::from([cell.fn_hash.clone()]), hosts: BTreeSet::from([host_of(&cell.ns)]) }),
             judged: None,
@@ -1227,7 +1270,8 @@ impl<'e> Req<'e> {
             f.state = State::Eval { cand: None };
             return Ok(Step::Again);
         }
-        f.state = match self.eng.memo.stale(&f.id, &f.asof) {
+        let dropped = if self.apart { None } else { self.eng.memo.stale(&f.id, &f.asof) };
+        f.state = match dropped {
             Some(ans) => State::Recheck { ans, idx: 0, read: Vec::new(), names: Names::new() },
             None => State::FromStore,
         };
@@ -1327,6 +1371,7 @@ impl<'e> Req<'e> {
             names: facts.names,
             cell: f.cell.clone(),
             inputs: facts.inputs,
+            caught: Vec::new(),
             memo: facts.memo,
             // An asof-dependent answer is not judged by a lineage check: its readers walk it.
             lin: if self.asof_dependent(f) { None } else { facts.lin },
@@ -1475,6 +1520,7 @@ impl<'e> Req<'e> {
             names: Arc::new(names),
             cell: f.cell.clone(),
             inputs: Vec::new(),
+            caught: Vec::new(),
             memo: false,
             lin: Some(lin),
             judged: None,
@@ -1591,7 +1637,7 @@ impl<'e> Req<'e> {
         licences: &[String],
         dependent: bool,
     ) -> Result<(), EngineError> {
-        if !self.current || self.scope.is_some() {
+        if !self.current || self.scope.is_some() || self.apart {
             return Ok(());
         }
         let Some(check) = Self::check_for(f, facts.lin.as_ref(), &facts.names, licences, dependent, false) else {
@@ -2135,7 +2181,9 @@ impl<'e> Req<'e> {
                     self.horizon().map_err(eng_eval)?;
                 }
                 let looked = match &spec {
-                    Spec::Cells { .. } if self.eng.memo.keeps_lists() => Some(self.kept_slice(&slice, asof)?),
+                    Spec::Cells { .. } if self.eng.memo.keeps_lists() && !self.apart => {
+                        Some(self.kept_slice(&slice, asof)?)
+                    }
                     _ => None,
                 };
                 let (cleared, held, seq) = match looked {
@@ -2246,7 +2294,7 @@ impl<'e> Req<'e> {
                 s
             }
             Some(cleared) => self.eng.memo.put_list(cleared, s),
-            None if s.computed && self.scope.is_none() => self.eng.memo.share(s),
+            None if s.computed && self.scope.is_none() && !self.apart => self.eng.memo.share(s),
             None => s,
         };
         self.slices.insert(key, s.clone());
@@ -2717,6 +2765,7 @@ impl<'e> Req<'e> {
         };
         Ok(Arc::new(FaultAns {
             id: f.id.clone(),
+            cell: f.cell.clone(),
             fault,
             known,
             lo,
@@ -2813,6 +2862,7 @@ impl<'e> Req<'e> {
                 names: facts.names,
                 cell: f.cell.clone(),
                 inputs: facts.inputs,
+                caught: how.caught.iter().map(|f| f.id.clone()).collect(),
                 memo,
                 lin: if how.dependent { None } else { facts.lin },
                 judged,
@@ -2843,6 +2893,7 @@ impl<'e> Req<'e> {
                 names: facts.names,
                 cell: f.cell.clone(),
                 inputs: facts.inputs,
+                caught: how.caught.iter().map(|f| f.id.clone()).collect(),
                 memo: false,
                 lin: if how.dependent { None } else { facts.lin },
                 judged,
@@ -2902,6 +2953,7 @@ impl<'e> Req<'e> {
             names: facts.names,
             cell: f.cell.clone(),
             inputs: facts.inputs,
+            caught: how.caught.iter().map(|f| f.id.clone()).collect(),
             memo,
             lin: if how.dependent { None } else { facts.lin },
             judged,
@@ -3110,7 +3162,7 @@ impl<'e> Req<'e> {
     /// Whether the request writes nothing but slice definitions: a read as of a past time when
     /// the engine does not store those (`store_past_reads`), or a scenario.
     pub(crate) fn stores_nothing(&self) -> bool {
-        self.scope.is_some() || (!self.current && !self.eng.store_past_reads)
+        self.scope.is_some() || self.apart || (!self.current && !self.eng.store_past_reads)
     }
 
     /// Before anything is stored (since 0.8.1, the stale read of 0.7.0): a new receipt that read a

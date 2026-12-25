@@ -170,6 +170,8 @@ pub(crate) struct Scope {
     pub(crate) slices: HashMap<String, SliceOverride>,
     /// The names of the overridden functions.
     pub(crate) affected: HashSet<String>,
+    /// No scenario, but every computed cell evaluated ([`Engine::check_figures`]): nothing held answers for one.
+    pub(crate) anew: bool,
 }
 
 /// A slice override: the members added, and the cell ids of those removed.

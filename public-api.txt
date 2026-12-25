@@ -130,6 +130,14 @@ impl core::fmt::Debug for datumesh_engine::ManifestPolicy
 pub fn datumesh_engine::ManifestPolicy::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for datumesh_engine::ManifestPolicy
 impl core::marker::StructuralPartialEq for datumesh_engine::ManifestPolicy
+#[non_exhaustive] pub enum datumesh_engine::Outcome
+pub datumesh_engine::Outcome::None(core::option::Option<datumesh_core::envelope::Fault>)
+pub datumesh_engine::Outcome::Refused(datumesh_engine::EngineError)
+pub datumesh_engine::Outcome::Value(datumesh_core::model::Scalar)
+impl core::clone::Clone for datumesh_engine::Outcome
+pub fn datumesh_engine::Outcome::clone(&self) -> Self
+impl core::fmt::Debug for datumesh_engine::Outcome
+pub fn datumesh_engine::Outcome::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub enum datumesh_engine::Pattern
 pub datumesh_engine::Pattern::Open
 pub datumesh_engine::Pattern::Range
@@ -164,6 +172,19 @@ pub fn datumesh_engine::ScenarioOverride::eq(&self, &Self) -> bool
 impl core::fmt::Debug for datumesh_engine::ScenarioOverride
 pub fn datumesh_engine::ScenarioOverride::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for datumesh_engine::ScenarioOverride
+#[non_exhaustive] pub struct datumesh_engine::CheckedFigure
+pub datumesh_engine::CheckedFigure::anew: datumesh_engine::Outcome
+pub datumesh_engine::CheckedFigure::cell: datumesh_core::model::Cell
+pub datumesh_engine::CheckedFigure::lowest: core::option::Option<alloc::boxed::Box<datumesh_engine::CheckedFigure>>
+pub datumesh_engine::CheckedFigure::own_asof: bool
+pub datumesh_engine::CheckedFigure::today: datumesh_engine::Outcome
+impl datumesh_engine::CheckedFigure
+pub fn datumesh_engine::CheckedFigure::comparable(&self) -> bool
+pub fn datumesh_engine::CheckedFigure::differs(&self) -> bool
+impl core::clone::Clone for datumesh_engine::CheckedFigure
+pub fn datumesh_engine::CheckedFigure::clone(&self) -> Self
+impl core::fmt::Debug for datumesh_engine::CheckedFigure
+pub fn datumesh_engine::CheckedFigure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct datumesh_engine::Budget
 impl datumesh_engine::Budget
 pub fn datumesh_engine::Budget::charge(&mut self, u64) -> core::result::Result<(), datumesh_engine::EvalError>
@@ -178,6 +199,7 @@ pub fn datumesh_engine::Budget::fmt(&self, &mut core::fmt::Formatter<'_>) -> cor
 pub struct datumesh_engine::Engine
 impl datumesh_engine::Engine
 pub fn datumesh_engine::Engine::builder(alloc::rcs::arc::Arc<(dyn datumesh_store::Store + core::marker::Send + core::marker::Sync)>, impl core::convert::Into<alloc::string::String>) -> datumesh_engine::EngineBuilder
+pub fn datumesh_engine::Engine::check_figures(&self, &[datumesh_core::model::Cell], core::option::Option<&str>) -> core::result::Result<alloc::vec::Vec<datumesh_engine::CheckedFigure>, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::clear_kept(&self)
 pub fn datumesh_engine::Engine::clear_memo(&self)
 pub fn datumesh_engine::Engine::get(&self, &datumesh_core::model::CellRef, core::option::Option<&str>) -> core::result::Result<datumesh_engine::Answer, datumesh_engine::EngineError>

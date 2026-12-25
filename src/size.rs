@@ -121,6 +121,7 @@ impl Obj {
                         + cell(&a.cell)
                         + inputs(&a.inputs)
                         + lineage(a.lin.as_ref())
+                        + a.caught.iter().map(|c| text(c.len()) + std::mem::size_of::<String>()).sum::<usize>()
                 }
                 Obj::Fault(f) => {
                     std::mem::size_of::<FaultAns>()

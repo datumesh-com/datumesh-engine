@@ -356,6 +356,7 @@
 mod acceptance;
 mod cache;
 mod check;
+mod check_figures;
 mod clock;
 mod engine;
 mod error;
@@ -371,6 +372,7 @@ mod unstored;
 mod whatif;
 
 pub use acceptance::LOCAL_DERIVATION_LICENCE;
+pub use check_figures::{CheckedFigure, Outcome};
 pub use clock::{Clock, SystemClock};
 pub use engine::{
     Answer, Engine, EngineBuilder, ManifestPolicy, MemoStats, ReceiptResolver, SummaryFn, DEFAULT_DEPTH_LIMIT,

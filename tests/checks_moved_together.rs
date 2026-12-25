@@ -28,6 +28,8 @@ use datumesh_engine::Engine;
 
 const ROW: &str = "rates.example.org/row";
 const F: &str = "calc.example.net/f";
+/// 12 months x 25 accounts = 312 figures: one question still needs two batches of 256.
+const GRID_ACCOUNTS: i64 = 25;
 const ALL: &str = "calc.example.net/all";
 const YEAR: &str = "calc.example.net/year";
 const BAL: &str = "calc.example.net/bal";
@@ -257,14 +259,21 @@ fn p1d_a_version_signed_ahead_moves_no_check() {
     // The clock past the as-of: the version answers now.
     w.clock.set("2027-06-01T00:00:00.000000Z");
     let e = w.engine();
-    let (f5, all) =
-        (bytes_of(&e.get(&acct(&w, 5), None).unwrap()), bytes_of(&e.get(&w.cellref(ALL, &[]), None).unwrap()));
+    let f5 = bytes_of(&e.get(&acct(&w, 5), None).unwrap());
+    let all = receipt_of(&e.get(&w.cellref(ALL, &[]), None).unwrap());
     let r = accounts_world(N);
     r.publish_late(&row_cell(&r, 5), "100", &t(12, 0), AHEAD);
     r.clock.set("2027-06-01T00:00:00.000000Z");
     let re = r.engine();
     assert_eq!(f5, bytes_of(&re.get(&acct(&r, 5), None).unwrap()), "f(5) after the as-of equals an empty store's");
-    assert_eq!(all, bytes_of(&re.get(&r.cellref(ALL, &[]), None).unwrap()), "and so does ALL");
+    // ALL: its value, tx, asof and licence, not its bytes: the other f(a) were signed before the clock moved in one world and after it in the other
+    // (`issued` is in a receipt), so their hashes, and ALL's inputs, differ.
+    let want = receipt_of(&re.get(&r.cellref(ALL, &[]), None).unwrap());
+    assert_eq!(
+        (all.value(), all.tx(), all.asof(), all.licence()),
+        (want.value(), want.tx(), want.asof(), want.licence()),
+        "and so does ALL, in value, tx, asof and licence"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------- 2
@@ -378,7 +387,7 @@ fn grid_world() -> World {
     });
     w.native_fn(BAL, &[F], &[("m", ONE)], |c, i, _| {
         let mut total = num("0");
-        for a in 1..=37 {
+        for a in 1..=GRID_ACCOUNTS {
             total = add(
                 &total,
                 &i.read(F, &args(&[("m", c.args["m"].scalar().unwrap().clone()), ("a", num(&a.to_string()))]))?,
@@ -394,7 +403,7 @@ fn grid_world() -> World {
         Ok(total)
     });
     for m in 1..=12 {
-        for a in 1..=37 {
+        for a in 1..=GRID_ACCOUNTS {
             w.publish(
                 &w.cell(ROW, &[("m", num(&m.to_string())), ("a", num(&a.to_string()))]),
                 &(m * a).to_string(),
@@ -469,7 +478,7 @@ const ACCOUNTS: usize = 8;
 
 /// member(n) = 2 * row(n) for n in 1..=60 (a list of worked-out cells); acc(a) = the sum of the slice member(n: *) + a; row(n) stored for
 /// n in 1..=61 (61 is read by none).
-fn list_world() -> World {
+fn list_world(accounts: i64) -> World {
     let mut w = World::new();
     w.stored_fn(ROW, &[("n", &ext(LIST + 1))]);
     w.native_fn(M, &[ROW], &[("n", &ext(LIST))], |c, i, _| {
@@ -480,9 +489,9 @@ fn list_world() -> World {
         let ms = i.read_slice(M, &pattern(&[("n", open())]))?;
         Ok(add(&sum(ms.iter().map(|m| &m.input.value)), c.args["a"].scalar().unwrap()))
     });
-    w.native_fn(ACCTOP, &[ACC], &[], |_, i, _| {
+    w.native_fn(ACCTOP, &[ACC], &[], move |_, i, _| {
         let mut total = num("0");
-        for a in 1..=ACCOUNTS {
+        for a in 1..=accounts {
             total = add(&total, &i.read(ACC, &args(&[("a", num(&a.to_string()))]))?);
         }
         Ok(total)
@@ -498,7 +507,23 @@ fn list_world() -> World {
 ///    `kept_bytes(2048)` makes it small (and `memo_capacity(0)` keeps the answers out); the reading is of `FROM receipts` statements.
 #[test]
 fn p5_the_members_of_a_proved_list_are_opened_once_not_once_for_each_account() {
-    let w = list_world();
+    let two = p5_receipt_reads(2);
+    let eight = p5_receipt_reads(ACCOUNTS as i64);
+    eprintln!("checks_moved: 5: receipts opened with 2 accounts: {two}, with {ACCOUNTS}: {eight}");
+    // With no memory at all the bound is 2 for each member (its own, and its row's) and at most 5 for each account.
+    assert!(
+        eight <= 2 * LIST + 5 * ACCOUNTS + 5,
+        "the reads grow with the list ({LIST}), not with the list times the accounts ({}): {eight}",
+        LIST * ACCOUNTS
+    );
+    // The growth: each further account adds at most 5, never the list's 60.
+    assert!(eight <= two + 5 * (ACCOUNTS - 2), "{ACCOUNTS} accounts against 2: {eight} against {two}");
+}
+
+/// The receipts opened ("SELECT bytes FROM receipts WHERE hash": a receipt opened; other statements have a sub-select on receipts) when a fresh
+/// engine asks one figure over `accounts` accounts, after a change that touches no member.
+fn p5_receipt_reads(accounts: i64) -> usize {
+    let w = list_world(accounts);
     let e = w.engine();
     e.get(&w.cellref(ACCTOP, &[]), None).unwrap();
     w.publish(&w.cell(ROW, &[("n", num(&(LIST + 1).to_string()))]), "999", &t(11, 0));
@@ -517,22 +542,17 @@ fn p5_the_members_of_a_proved_list_are_opened_once_not_once_for_each_account() {
     wire.take();
     // ONE figure over the accounts: a proved list is remembered within one question, not between questions, when nothing is kept.
     fresh.get(&w.cellref(ACCTOP, &[]), None).unwrap();
-    let sql = wire.take();
-    let reads = matching(&sql, "FROM receipts");
-    eprintln!("checks_moved: 5: receipt reads for {ACCOUNTS} accounts over a list of {LIST}: {reads}");
-    assert!(
-        reads <= 3 * LIST,
-        "the receipt reads grow with the list ({LIST}), not with the list times the accounts ({}): {reads}",
-        LIST * ACCOUNTS
-    );
+    matching(&wire.take(), "SELECT bytes FROM receipts WHERE hash")
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------- 3 (an error)
 
 /// 3b. A question that ends in an error (the work limit used up) still writes the checks it had proved, as today: asked again and again with a
 /// small work limit it gets to the end. ALL has 300 inputs and checking each costs one unit of work even when all are proved, so the change
-/// is a row no f reads (index 300, as p5 does with row 61): ALL has to check all its inputs (about 900 units the first time, three for each f,
-/// about 300 with all proved), and `work_limit(400)` stops the first try at least once and lets one end within a few tries.
+/// is a row no f reads (index 300, as p5 does with row 61): ALL has to check all its inputs. `check_use` counts one unit BEFORE it knows whether
+/// the input is answered, and looks at the input again afterwards: a proved f costs 2 units, one not yet proved 3. So ALL needs about 900 the first
+/// time and 600 when all are proved; `work_limit(750)` stops the first try (about 250 proved and written) and lets the second end
+/// (250 x 2 + 50 x 3 = 650): at least one stop, and the answer within a few tries.
 #[test]
 fn p3b_a_question_that_ends_in_an_error_still_writes_the_checks_it_proved() {
     const BIG: usize = 300;
@@ -542,7 +562,7 @@ fn p3b_a_question_that_ends_in_an_error_still_writes_the_checks_it_proved() {
     let mut stops = 0;
     let mut answered = None;
     for tries in 1..=10 {
-        let e = w.engine_with(|b| b.work_limit(400));
+        let e = w.engine_with(|b| b.work_limit(750));
         match e.get(&w.cellref(ALL, &[]), None) {
             Ok(a) => {
                 answered = Some((tries, bytes_of(&a)));

@@ -90,8 +90,7 @@ fn world(uses_s: [bool; K]) -> World {
             w.stored_fn(&f, &[(arg.as_str(), ONE)]);
         }
     }
-    for k in 0..K {
-        let use_s = uses_s[k];
+    for (k, use_s) in uses_s.into_iter().enumerate() {
         w.native_fn(&fig("e", k), &[a(k).as_str(), s(k).as_str()], &[], move |_, i, _| {
             if int(&rd(i, &a(k))?) == 0 {
                 Err(EvalError::Fault(Fault::Absent))

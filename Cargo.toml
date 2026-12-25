@@ -48,6 +48,10 @@ all-features = true
 
 # The integration tests use the native-test runtime: `cargo test --all-features`.
 [[test]]
+name = "kept_figure_new_input"
+required-features = ["native-test"]
+
+[[test]]
 name = "stored"
 required-features = ["native-test"]
 

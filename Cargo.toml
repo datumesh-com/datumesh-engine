@@ -254,3 +254,11 @@ required-features = ["native-test"]
 [[test]]
 name = "keep_at_limit"
 required-features = ["native-test"]
+
+[[test]]
+name = "kept_figure_new_input"
+required-features = ["native-test"]
+
+[[test]]
+name = "kept_new_way"
+required-features = ["native-test"]

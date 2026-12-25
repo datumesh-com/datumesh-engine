@@ -381,4 +381,4 @@ pub use engine::{
 pub use error::{ConfigError, EngineError, EvalError, StoreError};
 pub use runtime::{also_computed, Budget, FnBinding, Input, Inputs, Member, Pattern, Runtime, SlicePattern};
 pub use unstored::{keep_unstored, kept_at_limit, Unstored};
-pub use whatif::{Overrides, ScenarioAnswer, ScenarioOverride, Solve};
+pub use whatif::{NotReached, Overrides, ScenarioAnswer, ScenarioOverride, Solve};

@@ -15,6 +15,11 @@ has it. **Checks already moved wrongly stay in the store**: they need a store th
 **The checks of figures proved again are written together**, up to 256 in a transaction, instead of a commit for each, also when the
 question ends in an error (requires datumesh-store 0.8.3). A list that several figures of a question read is proved once in it.
 
+**A what-if says which lists it does not reach** (provisional): `ScenarioAnswer::not_reached`, a `NotReached` for each list of a stored
+function that the figure read and no override names, though a cell the scenario adds or gives a value belongs to it (`not_added`), or
+one it takes out of another list still stands in it (`not_removed`). A slice override changes the one slice it names (SPEC 5.9); a sum
+over a range of it came out without the added cell and without a word. No value changes.
+
 **Whether held figures are right** (provisional): `Engine::check_figures(cells, asof)` answers each cell twice as of one instant, as a new
 process would answer it today and worked out anew from the recorded cells and the definitions, and names the lowest figure where the
 two differ. The second way reads nothing the engine wrote. Nothing is written. `figure_checker` does the same one figure at a

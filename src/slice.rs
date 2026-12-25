@@ -136,6 +136,20 @@ pub(crate) fn cells_slice(
     ]))
 }
 
+/// Whether the arguments of `cell` are those of `pattern`: a bound one equal, a ranged one within, any value for an open one.
+pub(crate) fn holds(pattern: &SlicePattern, cell: &Cell) -> bool {
+    pattern.iter().all(|(k, p)| match (cell.args.get(k).and_then(Arg::scalar), p) {
+        (Some(v), Pattern::Value(bound)) => v == bound,
+        (Some(_), Pattern::Open) => true,
+        (Some(v), Pattern::Range { lo, hi }) => {
+            v.ty() == lo.ty()
+                && cmp_lexical(v.ty(), lo.lexical(), v.lexical()) != Ordering::Greater
+                && cmp_lexical(v.ty(), v.lexical(), hi.lexical()) != Ordering::Greater
+        }
+        (None, _) => false,
+    })
+}
+
 /// The version slice of `cell` over `[from, to]`.
 pub(crate) fn versions_slice(cell: &Cell, from: &str, to: &str) -> Result<Slice, Error> {
     Slice::from_value(&Value::Object(vec![

@@ -28,8 +28,8 @@ use crate::memo::Entry;
 use crate::runtime::{Budget, FnBinding, Input, Inputs, Member, Pattern, SlicePattern};
 use crate::sign::receipt_json;
 use crate::size::{args as args_bytes, text};
-use crate::slice::{cells_slice, extent_cells, spec_of, versions_slice, Given, Spec};
-use crate::whatif::{scoped_hash, Scope};
+use crate::slice::{cells_slice, extent_cells, holds, spec_of, versions_slice, Given, Spec};
+use crate::whatif::{scoped_hash, NotReached, Scope};
 
 /// The earliest instant: the asof and tx of a computed receipt with no inputs.
 pub(crate) const MIN_INSTANT: &str = "0001-01-01T00:00:00.000000Z";
@@ -508,6 +508,12 @@ pub(crate) struct Req<'e> {
     /// The overrides of a scenario ([`Engine::whatif`](crate::Engine::whatif)): the request
     /// evaluates in its scope, and writes nothing.
     scope: Option<Arc<Scope>>,
+    /// The lists read that the scenario does not reach (SPEC 5.9), one for each reading.
+    not_reached: Vec<NotReached>,
+    /// Which of them a list is, by its place in [`Req::slices`].
+    not_reached_lists: HashMap<(String, String), usize>,
+    /// Which of them the evaluation of a cell read, itself or below it, by asof and cell id.
+    not_reached_cells: HashMap<String, HashMap<String, BTreeSet<usize>>>,
     /// The function names each function name reaches through declared inputs, itself
     /// included, as of the request's asof (see [`Req::dependent`]).
     closures: HashMap<String, Arc<HashSet<String>>>,
@@ -546,8 +552,9 @@ enum Check {
 enum SliceOutcome {
     Ready(Arc<SliceRead>),
     Pending(Vec<Pend>),
-    /// A member over a computed function has no value (since the instant given).
-    Absent(String),
+    /// A member over a computed function has no value (since the instant given); with the lists below the members asked
+    /// that the scenario does not reach.
+    Absent(String, BTreeSet<usize>),
 }
 
 /// What [`Req::kept_slice`] found.
@@ -703,6 +710,9 @@ impl<'e> Req<'e> {
             learned: Vec::new(),
             budget: Budget::with_work(eng.fuel, eng.work_limit),
             scope: None,
+            not_reached: Vec::new(),
+            not_reached_lists: HashMap::new(),
+            not_reached_cells: HashMap::new(),
             closures: HashMap::new(),
             current: false,
             apart: false,
@@ -775,6 +785,25 @@ impl<'e> Req<'e> {
     /// The scenario's override of cell `id`, if any.
     pub(crate) fn overridden(&self, id: &str) -> Option<(Cell, Scalar)> {
         self.scope.as_ref().and_then(|s| s.values.get(id).cloned())
+    }
+
+    /// The lists that the evaluation of cell `id` read, itself or below it, and that the scenario does not reach.
+    pub(crate) fn not_reached_by(&self, id: &str) -> Vec<NotReached> {
+        NotReached::merged(self.lists_below(&self.asof, id).map(|i| self.not_reached[*i].clone()))
+    }
+
+    /// The places in [`Req::not_reached`] of the lists below cell `id` as of `asof`.
+    fn lists_below(&self, asof: &str, id: &str) -> impl Iterator<Item = &usize> {
+        self.not_reached_cells.get(asof).and_then(|m| m.get(id)).into_iter().flatten()
+    }
+
+    /// Those of a list read as of `asof`: itself, and what is below its members.
+    fn lists_of(&self, asof: &str, s: &SliceRead) -> BTreeSet<usize> {
+        if self.not_reached.is_empty() {
+            return BTreeSet::new();
+        }
+        let own = self.not_reached_lists.get(&(asof.to_string(), s.key.clone()));
+        own.into_iter().chain(s.member_ans.iter().flat_map(|a| self.lists_below(asof, &a.id))).copied().collect()
     }
 
     /// The answer of an overridden cell: its value, unsigned, valid from the asof on.
@@ -2068,7 +2097,7 @@ impl<'e> Req<'e> {
             // version of the same value is kept.
             SliceOutcome::Pending(_) if given.is_some() => return Ok(Check::Differs),
             SliceOutcome::Pending(list) => return Ok(Check::Pending(list)),
-            SliceOutcome::Absent(_) => return Ok(Check::Differs),
+            SliceOutcome::Absent(..) => return Ok(Check::Differs),
         };
         self.budget.work(1 + now.members.len() as u64).map_err(fail)?;
         let same = match old {
@@ -2134,9 +2163,14 @@ impl<'e> Req<'e> {
                 // members after it are neither evaluated nor charged. Members not answered yet
                 // before it are evaluated first (in key order; the run stops pushing them at
                 // the first that has no value).
+                let mut below = BTreeSet::new();
                 for cell in cells {
                     let id = cell.id();
-                    match self.lookup(&cell, &id, desc.clone(), asof)? {
+                    let found = self.lookup(&cell, &id, desc.clone(), asof)?;
+                    if !self.not_reached.is_empty() {
+                        below.extend(self.lists_below(asof, &id).copied());
+                    }
+                    match found {
                         Lookup::Ready(Done::Value(a)) => member_ans.push(a),
                         Lookup::Ready(Done::Fault(fa)) => {
                             absent = Some(fa.known.clone());
@@ -2153,7 +2187,7 @@ impl<'e> Req<'e> {
                     return Ok(SliceOutcome::Pending(pending));
                 }
                 if let Some(known) = absent {
-                    return Ok(SliceOutcome::Absent(known));
+                    return Ok(SliceOutcome::Absent(known, below));
                 }
                 for a in &member_ans {
                     members.push(MemberRec {
@@ -2255,7 +2289,16 @@ impl<'e> Req<'e> {
                 }
                 hi = if self.eng.memo.enabled() && changed { Some(just_after(asof)) } else { None };
                 match self.scope.clone() {
-                    Some(scope) => apply_scope(&scope, &slice, asof, &mut members),
+                    Some(scope) => {
+                        let pattern = match &spec {
+                            Spec::Cells { pattern } => Some(pattern),
+                            Spec::Versions { .. } => None,
+                        };
+                        if let Some(n) = apply_scope(&scope, &slice, pattern, asof, &mut members) {
+                            self.not_reached_lists.insert(key.clone(), self.not_reached.len());
+                            self.not_reached.push(n);
+                        }
+                    }
                     None if !changed => keep = cleared,
                     None => {}
                 }
@@ -2625,6 +2668,7 @@ impl<'e> Req<'e> {
             asof_read: false,
             fault_deps: Vec::new(),
             unmemo: false,
+            not_reached: BTreeSet::new(),
         };
         let (result, also) =
             crate::runtime::collecting_also(|| rt.evaluate(&f.desc, &f.cell, &mut reader, &mut budget));
@@ -2640,8 +2684,12 @@ impl<'e> Req<'e> {
             asof_read,
             fault_deps,
             unmemo,
+            not_reached,
             ..
         } = reader;
+        if !not_reached.is_empty() && !matches!(stop, Some(Stop::Pending(_))) {
+            self.not_reached_cells.entry(f.asof.clone()).or_default().insert(f.id.clone(), not_reached);
+        }
         // The other rows the evaluation computed (`also_computed`): answered after the request's cell, where the
         // request stores what it answers.
         if !also.is_empty() && !self.stores_nothing() && stop.is_none() {
@@ -3428,20 +3476,33 @@ struct Child {
 
 /// Applies a scenario to the members of a stored slice read as of `asof`: the removed members
 /// go, the value overrides of members apply, and the added members come (sorted by cell id).
-fn apply_scope(scope: &Scope, slice: &Slice, asof: &str, members: &mut Vec<MemberRec>) {
+/// Gives what the scenario changes elsewhere and not here, when no override names this slice (of cells matching `pattern`,
+/// none for a slice of versions).
+fn apply_scope(
+    scope: &Scope,
+    slice: &Slice,
+    pattern: Option<&SlicePattern>,
+    asof: &str,
+    members: &mut Vec<MemberRec>,
+) -> Option<NotReached> {
     let ov = scope.slices.get(slice.id());
     if let Some(list) = ov.and_then(|o| o.members.as_ref()) {
         // A members override replaces the whole member set: the stored members are left out.
         members.clear();
         members.extend(list.iter().map(|(c, v)| override_member(c, v, asof, scope)));
         members.sort_by(|a, b| a.id.cmp(&b.id));
-        return;
+        return None;
     }
     if let Some(o) = ov {
         members.retain(|m| !o.remove.contains(&m.id));
     }
+    let (mut changed, mut not_removed) = (HashSet::new(), Vec::new());
     for m in members.iter_mut() {
+        if let Some(c) = scope.gone.get(&m.id) {
+            not_removed.push(c.clone());
+        }
         if let Some((_, v)) = scope.values.get(&m.id) {
+            changed.insert(m.id.clone());
             m.value = v.clone();
             m.hash = scoped_hash(&m.id, v);
             m.scoped = true;
@@ -3453,6 +3514,17 @@ fn apply_scope(scope: &Scope, slice: &Slice, asof: &str, members: &mut Vec<Membe
         }
     }
     members.sort_by(|a, b| a.id.cmp(&b.id));
+    let pattern = pattern.filter(|_| ov.is_none())?;
+    let name = slice.function_name();
+    let not_added = scope
+        .values
+        .iter()
+        .filter(|(id, (c, _))| {
+            c.fn_hash == slice.fn_hash() && !changed.contains(*id) && holds(pattern, c) && c.function_name() == name
+        })
+        .map(|(_, (c, _))| c.clone())
+        .collect();
+    NotReached::new(slice, not_added, not_removed)
 }
 
 /// An overridden member of a slice, as the scenario reads it (its value in the scope).
@@ -3555,6 +3627,8 @@ struct Reader<'r, 'e> {
     /// A fault rests on something that is not a cell's fault (an absent slice member, which
     /// has no memo entry of its own): not memoised.
     unmemo: bool,
+    /// The lists read, here or below what was read, that the scenario does not reach (their places in [`Req::not_reached`]).
+    not_reached: BTreeSet<usize>,
 }
 
 impl Reader<'_, '_> {
@@ -3654,7 +3728,11 @@ impl Reader<'_, '_> {
         if at.is_some() {
             self.at_read = true;
         }
-        match self.req.lookup(&cell, &id, desc, &when)? {
+        let found = self.req.lookup(&cell, &id, desc, &when)?;
+        if !self.req.not_reached.is_empty() {
+            self.not_reached.extend(self.req.lists_below(&when, &id).copied());
+        }
+        match found {
             Lookup::Ready(Done::Value(a)) => {
                 let input = Input::new(a.value.clone(), a.hash.clone(), a.tx.clone(), a.asof.clone());
                 let at = at.map(str::to_string);
@@ -3690,6 +3768,7 @@ impl Reader<'_, '_> {
             SliceOutcome::Ready(s) => {
                 // 1 + members, once the members are obtained.
                 self.budget.charge_shared(1 + s.members.len() as u64)?;
+                self.not_reached.extend(self.req.lists_of(&asof, &s));
                 self.read.insert((s.entry.clone(), None), Rd::Slice(s.clone()));
                 Ok(s)
             }
@@ -3697,7 +3776,8 @@ impl Reader<'_, '_> {
                 self.stop = Some(Stop::Pending(list));
                 Err(EvalError::Suspended)
             }
-            SliceOutcome::Absent(known) => {
+            SliceOutcome::Absent(known, below) => {
+                self.not_reached.extend(below);
                 self.fault(&known, None);
                 Err(EvalError::Fault(Fault::Absent))
             }

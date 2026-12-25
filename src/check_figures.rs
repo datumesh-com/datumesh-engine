@@ -102,6 +102,15 @@ impl Engine {
         };
         cells.iter().map(|c| ways.check(c)).collect()
     }
+
+    /// The second way of [`check_figures`](Engine::check_figures) alone, so that a test can count what it reads.
+    #[cfg(feature = "native-test")]
+    pub fn check_figures_anew_only(&self, cell: &Cell, asof: &str) -> Result<Outcome, EngineError> {
+        let scope = Arc::new(Scope { anew: true, ..Scope::default() });
+        let budget = Budget::with_work(self.fuel, self.work_limit);
+        let Some(desc) = self.descriptor_of(&cell.fn_hash)? else { return Ok(Outcome::None(None)) };
+        outcome(&mut Req::scoped(self, asof, asof, scope, &budget).apart(), cell, &desc)
+    }
 }
 
 impl Ways<'_> {

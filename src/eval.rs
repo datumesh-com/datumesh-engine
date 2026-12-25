@@ -1554,12 +1554,12 @@ impl<'e> Req<'e> {
     /// kept it): only for a current read, and never where the answer is known to hold only until a later time
     /// ([`Req::holds_until`], asked by the caller).
     ///
-    /// The check is moved to the frame's horizon only when it names everything this proof rested on. A version kept
-    /// because its value came out equal keeps the receipt of the inputs it was first computed from, though it now rests
-    /// on others (`if a then b else c`, `a` changed, `b` and `c` equal): moved with the lineage it was born with, the
-    /// check would not see a change of the new inputs, and the version, and every version above it, would be served
-    /// for good. Where a name is missing the check stays as it is: what changed keeps it from being fresh, so later
-    /// requests walk, which is right however often.
+    /// The check is moved to the frame's horizon only with everything this proof rested on. A version kept because its
+    /// value came out equal keeps the receipt of the inputs it was first computed from, though it now rests on others
+    /// (`if a then b else c`, `a` changed, `b` and `c` equal): moved with the lineage it was born with, the check would not
+    /// see a change of the new inputs, and the version, and every version above it, would be served for good. What the
+    /// check does not name is added to it ([`datumesh_store::Store::widen_check`]). A store that cannot leaves the check as
+    /// it is: what changed keeps it from being fresh, so later requests walk, which is right however often.
     ///
     /// A version without a check gets the one the computation would have written ([`Req::check_for`]), by the flush.
     fn keep_check(
@@ -1588,12 +1588,14 @@ impl<'e> Req<'e> {
             return Ok(());
         };
         let (lineage, seq, at) = check;
-        if !names_all(held, &lineage) {
-            return Ok(());
-        }
-        match self.eng.store.record_checked(&f.id, r.tx(), r.asof(), seq, &at) {
+        let (op, moved) = if names_all(held, &lineage) {
+            ("record_checked", self.eng.store.record_checked(&f.id, r.tx(), r.asof(), seq, &at))
+        } else {
+            ("widen_check", self.eng.store.widen_check(&f.id, r.tx(), r.asof(), &lineage, (seq, at.as_str())))
+        };
+        match moved {
             Ok(()) | Err(datumesh_store::Error::Unsupported(_)) => Ok(()),
-            Err(e) => Err(StoreError::new("record_checked", e).into()),
+            Err(e) => Err(StoreError::new(op, e).into()),
         }
     }
 

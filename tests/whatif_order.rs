@@ -286,7 +286,9 @@ fn s4_slice_overrides_add_remove_and_replace() {
         LS,
         1,
         |w| Overrides::new().slice(netslice(w), vec![(nref(w, 9), num("55"))], vec![]),
-        Some(|w| w.publish(&w.cell(NET, &[("n", num("9"))]), "55", &at(12, 9))),
+        Some(|w| {
+            w.publish(&w.cell(NET, &[("n", num("9"))]), "55", &at(12, 9));
+        }),
         None,
     ));
     // 10 + 20 + ... + 80 = 360, plus k = 1: 361; without NET(2) = 20: 341; replaced by 5 and 6: 12.

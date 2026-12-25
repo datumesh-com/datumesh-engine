@@ -1333,8 +1333,8 @@ impl<'e> Req<'e> {
     }
 
     /// Whether the lineage check `row` of a computed version finds it fresh as of `asof`: no function,
-    /// name binding or host of its lineage moved since the check's point (see [`Req::held_ans`]). One
-    /// statement ([`datumesh_store::Store::high_water`]); a store without it answers no.
+    /// or host of its lineage moved since the check's point, and its names resolve as they did (see
+    /// [`Req::held_ans`]). One statement ([`datumesh_store::Store::standing`]); a store without it answers no.
     fn row_fresh(&mut self, asof: &str, row: &datumesh_store::CheckRow) -> Result<bool, EngineError> {
         let moved = asof >= row.checked_recorded.as_str();
         let (seq, rec) = if moved {
@@ -1343,16 +1343,15 @@ impl<'e> Req<'e> {
             (row.born_seq, row.born_recorded.as_str())
         };
         // The current high-water is read from the function table; an instant reads the versions it saw.
-        let at = if moved && self.current { None } else { Some(asof) };
-        let hw = match self.eng.store.high_water(&row.lineage, at) {
-            Ok(hw) => hw,
+        let current = moved && self.current;
+        // The names by what they resolve to, not by when they were bound: a binding's time is taken before its
+        // transaction commits, so one the computation could not see may carry an earlier time than the check.
+        let (hw, names) = match self.eng.store.standing(&row.lineage, asof, current) {
+            Ok(standing) => standing,
             Err(datumesh_store::Error::Unsupported(_)) => return Ok(false),
-            Err(e) => return Err(StoreError::new("high_water", e).into()),
+            Err(e) => return Err(StoreError::new("standing", e).into()),
         };
-        Ok(hw.fn_seq <= seq
-            && (at.is_none() || hw.fn_recorded.as_str() <= rec)
-            && hw.name_tx.as_str() <= rec
-            && hw.host_at.as_str() <= rec)
+        Ok(names && hw.fn_seq <= seq && (current || hw.fn_recorded.as_str() <= rec) && hw.host_at.as_str() <= rec)
     }
 
     /// Whether every direct input the receipt `cand` cites still stands as of `asof`, for a version

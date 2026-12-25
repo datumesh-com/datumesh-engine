@@ -31,6 +31,10 @@ Speed: many computed cells over one stored list. No answer, receipt or error cha
   recording) moves nothing when its time comes, and a figure two or more computed steps above it kept the old value. No
   check is written, nor moved, for an answer known to hold only until a later time: later reads walk its inputs. Checks
   written by earlier releases stay as they are.
+- **Fixed: a restricted licence whose declaration went was still answered from memory.** An answer in the memo was not
+  judged again when its publisher's key document came back without the declaration (SPEC 8.5), until a clear. A computed
+  answer under a licence that is not open now remembers when the key documents behind it were validated, and is judged
+  again when that changed: one store read for each publisher in a request, none for open licences.
 - **Fixed: an answer kept past a full memo.** A memo that filled up while a request's answers were put in started
   afresh and then kept the later answers without the way to them from their inputs, so a later change of a stored cell
   did not reach them.

@@ -81,6 +81,9 @@ pub(crate) struct Ans {
     /// What the answer rests on, for its computed version's lineage check (see [`Lin`]); none when
     /// that is not known.
     pub(crate) lin: Option<Lin>,
+    /// For a computed answer under a licence that is not open: the latest validation of the key documents of the
+    /// publishers whose declarations allowed it, its inputs' included (see [`Req::judged`]).
+    pub(crate) judged: Option<String>,
 }
 
 /// The lineage of an answer (CONTRACT-freshness-walk section 2): the stored functions it read and the
@@ -420,6 +423,9 @@ struct Frame {
     unchecked: bool,
 }
 
+/// A publisher's declarations, and when its key document was validated.
+type Publisher = (Option<Arc<Declarations>>, String);
+
 /// One request: its asof, its clock reading, and what it has answered so far.
 pub(crate) struct Req<'e> {
     eng: &'e Engine,
@@ -439,7 +445,7 @@ pub(crate) struct Req<'e> {
     slice_reads: BTreeMap<String, Arc<SliceRead>>,
     /// The declarations of each publisher host (SPEC 9.2), read from the store once per
     /// request: `None` when the store has no key document for the host, or one without.
-    declarations: HashMap<String, Option<Arc<Declarations>>>,
+    publishers: HashMap<String, Publisher>,
     /// The answers this request made (not taken from the memo), inputs first: for the memo.
     pub(crate) learned: Vec<Entry>,
     budget: Budget,
@@ -554,7 +560,7 @@ impl<'e> Req<'e> {
             fresh: Vec::new(),
             backfill: Vec::new(),
             slice_reads: BTreeMap::new(),
-            declarations: HashMap::new(),
+            publishers: HashMap::new(),
             learned: Vec::new(),
             budget: Budget::with_work(eng.fuel, eng.work_limit),
             scope: None,
@@ -636,6 +642,7 @@ impl<'e> Req<'e> {
             inputs: Vec::new(),
             memo: false,
             lin: None,
+            judged: None,
         })
     }
 
@@ -736,7 +743,29 @@ impl<'e> Req<'e> {
         if !self.names_hold(&a.names, asof)? {
             return Ok(None);
         }
+        // A publisher's declaration may have gone, or come, since the licence was judged: judged again.
+        if a.judged.is_some() && self.judged(&a.licence, &a.names, &a.cell)? != a.judged {
+            self.eng.memo.drop_cell(id);
+            return Ok(None);
+        }
         Ok(Some(a))
+    }
+
+    /// What a computed answer's licence was judged by, when it is not an open one: the latest validation of the key
+    /// documents of the publishers of `cell` and of the functions it rests on (`names`), whose declarations a restricted
+    /// licence needs (SPEC 8.5). One store read for each host in a request; none for an open licence.
+    fn judged(&mut self, licence: &str, names: &Names, cell: &Cell) -> Result<Option<String>, EvalError> {
+        if is_open(licence) {
+            return Ok(None);
+        }
+        let mut latest = String::new();
+        for ns in names.keys().map(|(n, _)| n.as_str()).chain([cell.ns.as_str()]) {
+            let (_, at) = self.publisher(ns)?;
+            if at > latest {
+                latest = at;
+            }
+        }
+        Ok(Some(latest))
     }
 
     /// A memoised fault holding at `asof` whose names still resolve as recorded.
@@ -800,6 +829,7 @@ impl<'e> Req<'e> {
             inputs: Vec::new(),
             memo: true,
             lin: Some(Lin { fns: BTreeSet::from([cell.fn_hash.clone()]), hosts: BTreeSet::from([host_of(&cell.ns)]) }),
+            judged: None,
         });
         self.learned.push(Entry::Value(a.clone()));
         Ok(Done::Value(a))
@@ -1104,6 +1134,7 @@ impl<'e> Req<'e> {
             return Ok(Step::Again);
         }
         let facts = self.facts(&read, names);
+        let judged = self.judged(&ans.licence, &facts.names, &f.cell).map_err(|e| engine_error(e, &f.id))?;
         Ok(Step::Done(Done::Value(self.kept(
             f,
             facts,
@@ -1112,6 +1143,7 @@ impl<'e> Req<'e> {
             &ans.value,
             (&ans.tx, &ans.asof),
             &ans.licence,
+            judged,
         ))))
     }
 
@@ -1126,6 +1158,7 @@ impl<'e> Req<'e> {
         value: &Scalar,
         (tx, asof): (&str, &str),
         licence: &str,
+        judged: Option<String>,
     ) -> Arc<Ans> {
         let (lo, hi) = if self.asof_dependent(f) {
             (f.asof.clone(), Some(just_after(&f.asof)))
@@ -1148,6 +1181,7 @@ impl<'e> Req<'e> {
             memo: facts.memo,
             // An asof-dependent answer is not judged by a lineage check: its readers walk it.
             lin: if self.asof_dependent(f) { None } else { facts.lin },
+            judged,
         })
     }
 
@@ -1293,6 +1327,7 @@ impl<'e> Req<'e> {
             inputs: Vec::new(),
             memo: false,
             lin: Some(lin),
+            judged: None,
         })))
     }
 
@@ -1517,6 +1552,7 @@ impl<'e> Req<'e> {
             let dependent = self.asof_dependent(f);
             self.queue_backfill(f, r, facts.lin.as_ref(), &facts.names, &licences, dependent);
         }
+        let judged = self.judged(r.licence(), &facts.names, &f.cell).map_err(|e| engine_error(e, &f.id))?;
         Ok(Step::Done(Done::Value(self.kept(
             f,
             facts,
@@ -1525,6 +1561,7 @@ impl<'e> Req<'e> {
             r.value(),
             (r.tx(), r.asof()),
             r.licence(),
+            judged,
         ))))
     }
 
@@ -2487,6 +2524,7 @@ impl<'e> Req<'e> {
                 self.queue_backfill(f, &p.receipt, facts.lin.as_ref(), &facts.names, &licences, how.dependent);
             }
             let r = &p.receipt;
+            let judged = self.judged(r.licence(), &facts.names, &f.cell).map_err(|e| engine_error(e, &f.id))?;
             return Ok(Arc::new(Ans {
                 id: f.id.clone(),
                 hash: r.hash().to_string(),
@@ -2502,6 +2540,7 @@ impl<'e> Req<'e> {
                 inputs: facts.inputs,
                 memo,
                 lin: if how.dependent { None } else { facts.lin },
+                judged,
             }));
         }
         // Licence inheritance (SPEC 8.5): the licence of the receipt to be issued now, or a
@@ -2511,6 +2550,7 @@ impl<'e> Req<'e> {
         let Some(licence) = rule.licence else {
             return Err(EngineError::Unlicensed { cell_id: f.id.clone(), reason: rule.reason });
         };
+        let judged = self.judged(&licence, &facts.names, &f.cell).map_err(|e| engine_error(e, &f.id))?;
         if self.scope.is_some() {
             // A scenario writes nothing: its answer is unsigned, and nothing is kept.
             return Ok(Arc::new(Ans {
@@ -2528,6 +2568,7 @@ impl<'e> Req<'e> {
                 inputs: facts.inputs,
                 memo: false,
                 lin: if how.dependent { None } else { facts.lin },
+                judged,
             }));
         }
         let summary = match &self.eng.summary {
@@ -2586,6 +2627,7 @@ impl<'e> Req<'e> {
             inputs: facts.inputs,
             memo,
             lin: if how.dependent { None } else { facts.lin },
+            judged,
         }))
     }
 
@@ -2660,17 +2702,30 @@ impl<'e> Req<'e> {
     /// its key document in the store; none when the store has no document for the host, or
     /// one without declarations.
     fn declarations(&mut self, ns: &str) -> Result<Option<Arc<Declarations>>, EngineError> {
-        let host = ns.split('/').next().unwrap_or(ns);
-        if let Some(d) = self.declarations.get(host) {
-            return Ok(d.clone());
+        match self.publisher(ns) {
+            Ok((d, _)) => Ok(d),
+            Err(EvalError::Store(e)) => Err(e.into()),
+            Err(e) => Err(engine_error(e, ns)),
         }
-        let d = match self.eng.store.namespace(host).map_err(|e| StoreError::new("namespace", e))? {
+    }
+
+    /// The declarations of the host of `ns` and when its key document was validated (empty with no document), both from
+    /// one read of the store for the request.
+    fn publisher(&mut self, ns: &str) -> Result<Publisher, EvalError> {
+        let host = ns.split('/').next().unwrap_or(ns);
+        if let Some(p) = self.publishers.get(host) {
+            return Ok(p.clone());
+        }
+        let p = match self.eng.store.namespace(host).map_err(store_err("namespace"))? {
             // The store checked the document when it was recorded (SPEC 9.2).
-            Some(n) => KeyDocument::from_json(host, &n.keydoc).ok().and_then(|k| k.declarations).map(Arc::new),
-            None => None,
+            Some(n) => (
+                KeyDocument::from_json(host, &n.keydoc).ok().and_then(|k| k.declarations).map(Arc::new),
+                n.validated_at,
+            ),
+            None => (None, String::new()),
         };
-        self.declarations.insert(host.to_string(), d.clone());
-        Ok(d)
+        self.publishers.insert(host.to_string(), p.clone());
+        Ok(p)
     }
 
     /// Licence inheritance (SPEC 8.5, core's `inherit_licence`) for frame `f`'s cell over the

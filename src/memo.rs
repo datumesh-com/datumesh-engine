@@ -279,6 +279,19 @@ impl Memo {
         holding(&self.lock().nodes.get(cell_id)?.stale, asof)
     }
 
+    /// Drops the answers of `cell_id`; those of the cells that read it stay, each judged by its own request.
+    pub(crate) fn drop_cell(&self, cell_id: &str) {
+        let mut gone = Vec::new();
+        let mut s = self.lock();
+        s.rev += 1;
+        let id = s.nodes.get_key_value(cell_id).map(|(k, _)| k.clone());
+        if let Some(id) = id {
+            s.drop_answers(id, &mut gone);
+        }
+        drop(s);
+        drop(gone);
+    }
+
     /// Registers an evaluation; returns the revision it began at.
     pub(crate) fn begin(&self) -> u64 {
         let mut s = self.lock();

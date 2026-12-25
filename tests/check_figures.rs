@@ -41,12 +41,19 @@ const SAFE: &str = "calc.example.net/safe";
 const ABOVE: &str = "calc.example.net/above";
 const ABOVE2: &str = "calc.example.net/above2";
 const ABOVE3: &str = "calc.example.net/above3";
+const LK: &str = "calc.example.net/lk";
+const MV: &str = "calc.example.net/mv";
+const CHAINB: &str = "calc.example.net/chainb";
+const BIGF: &str = "calc.example.net/bigf";
 const OWN: &str = "calc.example.net/own";
 const HEAVY: &str = "calc.example.net/heavy";
 const ONE: &str = r#"{"type":"number","unit":"1","valid":false}"#;
 const R1: &str = "https://rates.example.org/licences/restricted";
 const FROM: &str = "2020-01-01T00:00:00.000000Z";
 const N: usize = 6;
+const LINKS: usize = 40;
+/// The small fuel of c11: a link's movement charges a tenth of it.
+const SMALL_FUEL: u64 = 1_000;
 
 fn ext(rows: usize) -> String {
     let all: Vec<String> = (1..=rows).map(|n| format!(r#""{n}""#)).collect();
@@ -103,6 +110,33 @@ fn world() -> World {
     w.native_fn(HEAVY, &[SB], &[], |_, i, b| {
         let v = i.read(SB, &args(&[("kb", num("1"))]))?;
         b.charge(500)?;
+        Ok(v)
+    });
+    // c11: a chain of links that reads the link below FIRST, each with a movement of its own charging 100 (a tenth of the small fuel).
+    w.native_fn(MV, &[SB], &[("n", &ext(LINKS))], |c, i, b| {
+        let v = i.read(SB, &args(&[("kb", num("1"))]))?;
+        b.charge(100)?;
+        Ok(add(&v, c.args["n"].scalar().unwrap()))
+    });
+    w.native_fn(LK, &[LK, MV], &[("n", &ext(LINKS))], |c, i, _| {
+        let n = int(c.args["n"].scalar().unwrap());
+        let below = if n == 1 { num("0") } else { i.read(LK, &args(&[("n", num(&(n - 1).to_string()))]))? };
+        Ok(add(&below, &i.read(MV, &args(&[("n", num(&n.to_string()))]))?))
+    });
+    // A chain charged BEFORE its read, and one figure that alone needs more than the small fuel.
+    w.native_fn(CHAINB, &[CHAINB, SB], &[("n", &ext(LINKS))], |c, i, b| {
+        b.charge(100)?;
+        let n = int(c.args["n"].scalar().unwrap());
+        let below = if n == 1 {
+            i.read(SB, &args(&[("kb", num("1"))]))?
+        } else {
+            i.read(CHAINB, &args(&[("n", num(&(n - 1).to_string()))]))?
+        };
+        Ok(add(&below, &num("1")))
+    });
+    w.native_fn(BIGF, &[SB], &[], |_, i, b| {
+        let v = i.read(SB, &args(&[("kb", num("1"))]))?;
+        b.charge(3 * SMALL_FUEL)?;
         Ok(v)
     });
     w
@@ -586,4 +620,84 @@ fn c10_a_fault_two_levels_above_an_otherwise_is_named_with_the_lowest_that_diffe
     assert_eq!(value_of(&w, &d), "5", "and so is d");
     // By the engine's author's reading, not asserted: q asked directly is now 5, since p was asked.
     eprintln!("check_figures: c10: q asked directly after p: {}", value_of(&w, &q));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------- 11
+
+fn link(w: &World, n: usize) -> Cell {
+    w.cell(LK, &[("n", num(&n.to_string()))])
+}
+
+/// 11. Worked out anew over the limit. A chain of 40 links (each a movement of 100 steps, the small fuel 1,000) that reads the link below first,
+///     made in several questions with `keep_at_limit(true)`. (a) the last link alone: compared, no difference, not refused; (b) the figure checker
+///     over all links from the last to the first: every one compared, none refused, and the natives are called about once for each link in the anew
+///     way, not once for each link and reader; (c) a chain charged BEFORE its read, and one figure that alone needs more than the fuel: refused as
+///     over the limit after at most two tries, no endless loop; (d) a chain that needs more than ten times the fuel: refused, not endless.
+#[test]
+fn c11_a_figure_worked_out_anew_over_the_limit_is_asked_again_and_then_refused() {
+    let w = world();
+    put(&w, SB, "kb", "10", &t(10, 1));
+    // Made in several questions: each stops at the small fuel and keeps what it finished.
+    let maker = || w.engine_with(|b| b.fuel(SMALL_FUEL).keep_at_limit(true));
+    let last = link(&w, LINKS);
+    let mut made = false;
+    for _ in 0..10 {
+        let r = datumesh_core::CellRef {
+            ns: last.ns.clone(),
+            fn_name: last.fn_name.clone(),
+            args: last.args.clone(),
+            asof: None,
+        };
+        if maker().get(&r, None).is_ok() {
+            made = true;
+            break;
+        }
+    }
+    assert!(made, "setup: the chain is made in a few questions");
+    let asof = w.clock.now();
+    let checker_engine = || w.engine_with(|b| b.fuel(SMALL_FUEL));
+    // (a) the last link alone.
+    let figs = checker_engine().check_figures(&[last.clone()], None).unwrap();
+    eprintln!("check_figures: c11a: {:?}", figs[0]);
+    assert!(!figs[0].differs(), "(a) no difference: {:?}", figs[0]);
+    assert!(matches!(figs[0].anew, Outcome::Value(_)), "(a) compared, not refused: {:?}", figs[0].anew);
+    // (b) the checker over all links, from the last to the first.
+    w.reset_calls();
+    let mut fc = checker_engine().figure_checker(&asof);
+    for n in (1..=LINKS).rev() {
+        let f = fc.check(&link(&w, n)).unwrap_or_else(|e| panic!("link {n}: {e:?}"));
+        assert!(!f.differs(), "(b) link {n}: {f:?}");
+        assert!(matches!(f.anew, Outcome::Value(_)), "(b) link {n} compared, not refused: {:?}", f.anew);
+    }
+    let (links, movements) = (w.calls(LK), w.calls(MV));
+    eprintln!("check_figures: c11b: calls: links {links}, movements {movements}");
+    assert!(
+        links <= 2 * LINKS + 10,
+        "(b) about once for each link, not once for each link and reader: {links} calls of the link"
+    );
+    assert!(movements <= LINKS + 10, "(b) {movements} calls of the movement");
+    // (c) a chain charged BEFORE its read, and one figure that alone needs more than the fuel.
+    let big_engine = w.engine();
+    let chainb = w.cell(CHAINB, &[("n", num(&LINKS.to_string()))]);
+    let bigf = fig(&w, BIGF, None);
+    for c in [&chainb, &bigf] {
+        let r =
+            datumesh_core::CellRef { ns: c.ns.clone(), fn_name: c.fn_name.clone(), args: c.args.clone(), asof: None };
+        big_engine.get(&r, None).unwrap();
+    }
+    w.reset_calls();
+    let figs = checker_engine().check_figures(&[chainb, bigf], None).unwrap();
+    for f in &figs {
+        eprintln!("check_figures: c11c: {f:?}");
+        assert!(!f.differs(), "(c) never a difference: {f:?}");
+        assert!(matches!(f.anew, Outcome::Refused(_)), "(c) refused as over the limit: {:?}", f.anew);
+    }
+    assert!(w.calls(BIGF) <= 4, "(c) one figure over the fuel alone: at most two tries: {} calls", w.calls(BIGF));
+    assert!(w.calls(CHAINB) <= 2 * (LINKS + 5), "(c) no endless loop: {} calls of the chain", w.calls(CHAINB));
+    // (d) a chain that needs more than ten times the fuel: refused, not endless.
+    let tiny = w.engine_with(|b| b.fuel(300));
+    let figs = tiny.check_figures(&[last], None).unwrap();
+    eprintln!("check_figures: c11d: {:?}", figs[0]);
+    assert!(!figs[0].differs(), "(d) {:?}", figs[0]);
+    assert!(matches!(figs[0].anew, Outcome::Refused(_)), "(d) refused, not endless: {:?}", figs[0].anew);
 }

@@ -511,6 +511,9 @@ pub(crate) struct Req<'e> {
     slice_reads: BTreeMap<String, Arc<SliceRead>>,
     /// How many new receipts [`Req::flush`] stored.
     written: usize,
+    /// How many held versions were evaluated again, gave the same value, and have their check to write: the next question
+    /// finds them held, as it finds a new one.
+    stood_again: usize,
     /// The declarations of each publisher host (SPEC 9.2), read from the store once per
     /// request: `None` when the store has no key document for the host, or one without.
     publishers: HashMap<String, Publisher>,
@@ -727,6 +730,7 @@ impl<'e> Req<'e> {
             unproved: HashMap::new(),
             slice_reads: BTreeMap::new(),
             written: 0,
+            stood_again: 0,
             publishers: HashMap::new(),
             learned: Vec::new(),
             budget: Budget::with_work(eng.fuel, eng.work_limit),
@@ -1748,6 +1752,8 @@ impl<'e> Req<'e> {
     /// it is: what changed keeps it from being fresh, so later requests walk, which is right however often.
     ///
     /// A version without a check gets the one the computation would have written ([`Req::check_for`]), by the flush.
+    ///
+    /// Gives whether a check is to be written.
     fn keep_check(
         &mut self,
         f: &Frame,
@@ -1755,12 +1761,12 @@ impl<'e> Req<'e> {
         facts: &Facts,
         licences: &[String],
         dependent: bool,
-    ) -> Result<(), EngineError> {
+    ) -> Result<bool, EngineError> {
         if !self.current || self.scope.is_some() || self.apart {
-            return Ok(());
+            return Ok(false);
         }
         let Some(check) = Self::check_for(f, facts.lin.as_ref(), &facts.names, licences, dependent, false) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(held) = &f.held else {
             if f.unchecked {
@@ -1771,7 +1777,7 @@ impl<'e> Req<'e> {
                     check,
                 });
             }
-            return Ok(());
+            return Ok(f.unchecked);
         };
         let (lineage, seq, at) = check;
         self.moves.push(Moved {
@@ -1785,7 +1791,7 @@ impl<'e> Req<'e> {
         if self.moves.len() >= VERSIONS_AT_ONCE {
             self.write_moves()?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Writes the checks to move, together: a commit for each figure proved again cost more than the proof. What was
@@ -1807,7 +1813,10 @@ impl<'e> Req<'e> {
             match self.eng.store.record_checked_many(&items) {
                 Ok(()) => {}
                 Err(datumesh_store::Error::Unsupported(_)) => return Ok(()),
-                Err(e) => return Err(StoreError::new("record_checked_many", e).into()),
+                Err(e) => {
+                    self.stood_again = 0;
+                    return Err(StoreError::new("record_checked_many", e).into());
+                }
             }
         }
         Ok(())
@@ -2997,7 +3006,8 @@ impl<'e> Req<'e> {
                 && cand.as_ref().is_some_and(|c| c.receipt.hash() == p.receipt.hash())
                 && !self.holds_until(f, &facts.hi, facts.lin.as_ref(), &facts.names)?
             {
-                self.keep_check(f, &p.receipt, &facts, &licences, how.dependent)?;
+                let kept = self.keep_check(f, &p.receipt, &facts, &licences, how.dependent)?;
+                self.stood_again += usize::from(kept);
             }
             let r = &p.receipt;
             let lin = facts.lin.as_ref().filter(|_| !how.dependent);
@@ -3400,7 +3410,8 @@ impl<'e> Req<'e> {
     /// Stores the cells this request had finished when it stopped at its limit, at most `most` of them, as
     /// [`flush`](Req::flush) stores those of a request that ends; how many. The first finished: a cell's inputs are finished
     /// before it, so they are always among them. What waited, and the cell it stopped at, never got here. Cells held
-    /// before are not among them: they are not made anew.
+    /// before are not among them: they are not made anew. But one that had to be evaluated again, gave the same value and has
+    /// its check written now counts: the next question finds it held.
     pub(crate) fn keep_finished(&mut self, most: usize) -> Result<usize, EngineError> {
         if self.stores_nothing() {
             return Ok(0);
@@ -3422,9 +3433,10 @@ impl<'e> Req<'e> {
             self.learned.retain(|e| matches!(e, Entry::Value(a) if !dropped.contains(&a.hash)));
             self.to_keep.clear();
             self.backfill.clear();
+            self.stood_again = 0;
         }
         self.flush()?;
-        Ok(self.written)
+        Ok(self.written + self.stood_again)
     }
 
     /// Writes the request's new manifests, receipts and computed versions: manifests and

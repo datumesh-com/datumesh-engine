@@ -15,6 +15,10 @@ has it. **Checks already moved wrongly stay in the store**: they need a store th
 **The checks of figures proved again are written together**, up to 256 in a transaction, instead of a commit for each, also when the
 question ends in an error (requires datumesh-store 0.8.3). A list that several figures of a question read is proved once in it.
 
+**What a stopped question kept counts the held figures it had to evaluate again** ([`kept_at_limit`]): a figure whose inputs changed and
+whose value came out the same, or whose check the store no longer trusts, keeps its receipt, and only its check is written. The next
+question goes on from it, but the count said 0, so a caller was told that asking again stops at the same place.
+
 **After one changed cell, a figure over a list read at given cells is proved, not worked out again.** Its members not yet answered are
 proved from what is held, at any depth, before the figure above them is judged; until now a member not yet answered counted as a
 difference, and the function ran. Nothing is evaluated for it: a member that cannot be proved ends the proving, and the function runs

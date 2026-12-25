@@ -598,17 +598,27 @@ impl<'e> Req<'e> {
         req
     }
 
+    /// A new budget of the engine's fuel and work, for the next of several cells asked in one request.
+    pub(crate) fn renew_budget(&mut self) {
+        self.budget = Budget::with_work(self.eng.fuel, self.eng.work_limit);
+    }
+
     /// Whether the cell's value may change under the scenario's overrides: a computed cell
     /// whose function reaches an overridden function through its declared inputs (as of the
     /// request's asof). Such a cell is evaluated in the scope and never answered from the memo
     /// or the store. Always false outside a scenario, and for a stored cell (its own override
     /// is the only change it can have).
     fn dependent(&mut self, cell: &Cell, desc: &FunctionDescriptor) -> Result<bool, EvalError> {
+        self.reaches(&cell.function_name(), desc)
+    }
+
+    /// [`dependent`](Req::dependent), for every cell of the function `fn_name`.
+    fn reaches(&mut self, fn_name: &str, desc: &FunctionDescriptor) -> Result<bool, EvalError> {
         let Some(scope) = self.scope.clone() else { return Ok(false) };
         if desc.lang == STORED || scope.affected.is_empty() {
             return Ok(false);
         }
-        let closure = self.closure(&cell.function_name())?;
+        let closure = self.closure(fn_name)?;
         Ok(closure.iter().any(|n| scope.affected.contains(n)))
     }
 
@@ -635,7 +645,7 @@ impl<'e> Req<'e> {
     }
 
     /// The scenario's override of cell `id`, if any.
-    fn overridden(&self, id: &str) -> Option<(Cell, Scalar)> {
+    pub(crate) fn overridden(&self, id: &str) -> Option<(Cell, Scalar)> {
         self.scope.as_ref().and_then(|s| s.values.get(id).cloned())
     }
 
@@ -879,7 +889,7 @@ impl<'e> Req<'e> {
                 if self.done_at(&p.asof, &p.id).is_some() {
                     continue;
                 }
-                self.budget = Budget::with_work(self.eng.fuel, self.eng.work_limit);
+                self.renew_budget();
                 if self.run_roots(vec![p], false).is_err() {
                     self.companions.clear();
                     return;
@@ -1007,6 +1017,10 @@ impl<'e> Req<'e> {
     pub(crate) fn scope_run(&mut self, cell: Cell, desc: Arc<FunctionDescriptor>) -> Result<Done, EngineError> {
         let id = cell.id();
         let asof = self.asof.clone();
+        // Another cell of the request may have needed it already.
+        if let Some(d) = self.done_at(&asof, &id) {
+            return Ok(d.clone());
+        }
         for p in self.scope_order(&cell)? {
             // An overridden cell's answer is the override, given by `lookup` (not evaluated here).
             if self.done_at(&p.asof, &p.id).is_some() || self.overridden(&p.id).is_some() {
@@ -1026,7 +1040,8 @@ impl<'e> Req<'e> {
     }
 
     /// The dependent computed cells in the lineage of `top`'s latest computed version, inputs
-    /// first (a post-order walk of the receipts, which are acyclic).
+    /// first (a post-order walk of the receipts, which are acyclic). Only an order: a cell left
+    /// out of it is evaluated when its reader asks for it.
     fn scope_order(&mut self, top: &Cell) -> Result<Vec<Pend>, EngineError> {
         let asof = self.asof.clone();
         let Some((v, bytes)) = self
@@ -1040,57 +1055,80 @@ impl<'e> Req<'e> {
         let root = self.eng.parsed(&v.receipt_hash, &bytes)?;
         let mut seen: HashSet<String> = HashSet::from([top.id()]);
         let mut out = Vec::new();
-        let mut stack: Vec<(Arc<Parsed>, Arc<FunctionDescriptor>, bool)> = Vec::new();
-        for c in self.lineage(&root)? {
-            if let Some(d) = self.scope_child(&c)? {
-                stack.push((c, d, false));
-            }
-        }
-        while let Some((r, d, expanded)) = stack.pop() {
-            let cell = r.receipt.cell().clone();
-            let id = cell.id();
+        let mut lists: HashMap<String, Vec<Arc<Child>>> = HashMap::new();
+        let mut stack: Vec<(Arc<Child>, bool)> = Vec::new();
+        self.scope_children(&root, &mut lists, &mut stack)?;
+        while let Some((c, expanded)) = stack.pop() {
             if expanded {
-                out.push(Pend { cell, id, desc: d, asof: asof.clone() });
+                let cell = c.receipt.receipt.cell().clone();
+                out.push(Pend { cell, id: c.id.clone(), desc: c.desc.clone(), asof: asof.clone() });
                 continue;
             }
-            if !seen.insert(id) {
+            // One answered for another cell of the request needs nothing below it.
+            if !seen.insert(c.id.clone()) || self.done_at(&asof, &c.id).is_some() {
                 continue;
             }
-            stack.push((r.clone(), d, true));
-            for c in self.lineage(&r)? {
-                if let Some(cd) = self.scope_child(&c)? {
-                    stack.push((c, cd, false));
-                }
-            }
+            stack.push((c.clone(), true));
+            self.scope_children(&c.receipt, &mut lists, &mut stack)?;
         }
         Ok(out)
     }
 
-    /// The descriptor of `r`'s cell, when that cell is a dependent computed one.
-    fn scope_child(&mut self, r: &Parsed) -> Result<Option<Arc<FunctionDescriptor>>, EngineError> {
-        let cell = r.receipt.cell();
-        let Some(d) = self.eng.descriptor_of(&cell.fn_hash)? else { return Ok(None) };
-        let dependent = self.dependent(cell, &d).map_err(|e| engine_error(e, &cell.id()))?;
-        Ok(dependent.then_some(d))
-    }
-
-    /// The receipts a receipt reads: its inputs, and for a slice entry its members' receipts.
-    fn lineage(&mut self, r: &Parsed) -> Result<Vec<Arc<Parsed>>, EngineError> {
-        let mut out = Vec::new();
+    /// Puts on `stack` the dependent computed cells among what `r` reads: its inputs, and the members of the slices it
+    /// cites. The members of a function that reaches no override (a stored one always) are none of them, and are not
+    /// listed; those of another slice are listed once for each entry (`lists`), however many receipts cite it.
+    fn scope_children(
+        &mut self,
+        r: &Parsed,
+        lists: &mut HashMap<String, Vec<Arc<Child>>>,
+        stack: &mut Vec<(Arc<Child>, bool)>,
+    ) -> Result<(), EngineError> {
         for entry in r.receipt.inputs() {
-            if entry.starts_with("slice:") {
-                let Some(bytes) = self.eng.manifest_bytes(entry)? else { continue };
-                let m = Manifest::from_json(&bytes).map_err(EngineError::Invalid)?;
-                for h in m.members() {
-                    if let Some(p) = self.receipt(h)? {
-                        out.push(p);
-                    }
+            if !entry.starts_with("slice:") {
+                stack.extend(self.scope_child(entry)?.map(|c| (c, false)));
+                continue;
+            }
+            if !lists.contains_key(entry) {
+                let mut found = Vec::new();
+                for h in self.scope_members(entry)? {
+                    found.extend(self.scope_child(&h)?);
                 }
-            } else if let Some(p) = self.receipt(entry)? {
-                out.push(p);
+                lists.insert(entry.clone(), found);
+            }
+            stack.extend(lists[entry].iter().map(|c| (c.clone(), false)));
+        }
+        Ok(())
+    }
+
+    /// The receipts of the members of the slice `entry`, when its function reaches an override; else none.
+    fn scope_members(&mut self, entry: &str) -> Result<Vec<String>, EngineError> {
+        // The row says which slice it is, without its members (a store before 0.6.5 has the manifest alone).
+        if let Some(row) = self.member_set(entry)? {
+            let slice = Slice::from_json(&row.slice).map_err(EngineError::Invalid)?;
+            if !self.scope_lists(&slice)? {
+                return Ok(Vec::new());
             }
         }
-        Ok(out)
+        let Some(bytes) = self.eng.manifest_bytes(entry)? else { return Ok(Vec::new()) };
+        let m = Manifest::from_json(&bytes).map_err(EngineError::Invalid)?;
+        Ok(if self.scope_lists(m.slice())? { m.members().to_vec() } else { Vec::new() })
+    }
+
+    /// Whether the members of `slice` are dependent computed cells.
+    fn scope_lists(&mut self, slice: &Slice) -> Result<bool, EngineError> {
+        let Some(d) = self.eng.descriptor_of(slice.fn_hash())? else { return Ok(false) };
+        let name = slice.function_name();
+        self.reaches(&name, &d).map_err(|e| engine_error(e, slice.id()))
+    }
+
+    /// The cell of the receipt `hash`, when it is a dependent computed one.
+    fn scope_child(&mut self, hash: &str) -> Result<Option<Arc<Child>>, EngineError> {
+        let Some(receipt) = self.receipt(hash)? else { return Ok(None) };
+        let cell = receipt.receipt.cell();
+        let Some(desc) = self.eng.descriptor_of(&cell.fn_hash)? else { return Ok(None) };
+        let id = cell.id();
+        let dependent = self.dependent(cell, &desc).map_err(|e| engine_error(e, &id))?;
+        Ok(dependent.then(|| Arc::new(Child { receipt, id, desc })))
     }
 
     /// A dropped answer to recheck, if the memo has one holding at the asof.
@@ -3124,6 +3162,13 @@ impl<'e> Req<'e> {
         self.slice_reads.clear();
         Ok(())
     }
+}
+
+/// A dependent computed cell a receipt reads ([`Req::scope_order`]).
+struct Child {
+    receipt: Arc<Parsed>,
+    id: String,
+    desc: Arc<FunctionDescriptor>,
 }
 
 /// Applies a scenario to the members of a stored slice read as of `asof`: the removed members

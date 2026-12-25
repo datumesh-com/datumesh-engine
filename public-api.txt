@@ -193,6 +193,7 @@ pub fn datumesh_engine::Engine::set_accepted_licences(&self, alloc::collections:
 pub fn datumesh_engine::Engine::stored_version_added(&self, &str)
 impl datumesh_engine::Engine
 pub fn datumesh_engine::Engine::whatif(&self, &datumesh_core::model::CellRef, core::option::Option<&str>, &datumesh_engine::Overrides, core::option::Option<&datumesh_engine::Solve>) -> core::result::Result<datumesh_engine::ScenarioAnswer, datumesh_engine::EngineError>
+pub fn datumesh_engine::Engine::whatif_many(&self, &[datumesh_core::model::CellRef], core::option::Option<&str>, &datumesh_engine::Overrides) -> core::result::Result<alloc::vec::Vec<core::result::Result<datumesh_engine::ScenarioAnswer, datumesh_engine::EngineError>>, datumesh_engine::EngineError>
 impl core::fmt::Debug for datumesh_engine::Engine
 pub fn datumesh_engine::Engine::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl datumesh_core::verify::Resolver for datumesh_engine::Engine

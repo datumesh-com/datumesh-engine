@@ -261,7 +261,9 @@
 //!
 //! [`Engine::whatif`] (since 0.5.0) evaluates a cell with overrides in place, as a labelled
 //! scenario: nothing is written, signed or memoised, and the answer has no receipt. A solve
-//! ([`Solve`]) finds the value of one number cell by bisection.
+//! ([`Solve`]) finds the value of one number cell by bisection. [`Engine::whatif_many`] (provisional)
+//! answers several cells under one set of overrides, each with its own error, evaluating what they
+//! share once.
 //!
 //! The cost of the restart scheme: a function whose k computed inputs are all missing when it
 //! starts runs up to k + 1 times and re-reads its earlier inputs each time (O(k^2) reads at

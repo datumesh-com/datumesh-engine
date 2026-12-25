@@ -218,3 +218,11 @@ required-features = ["native-test"]
 [[test]]
 name = "read_slice_at_leaves"
 required-features = ["native-test"]
+
+[[test]]
+name = "whatif_order"
+required-features = ["native-test"]
+
+[[test]]
+name = "whatif_many"
+required-features = ["native-test"]

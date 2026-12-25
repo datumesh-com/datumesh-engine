@@ -500,6 +500,10 @@ pub(crate) struct Req<'e> {
     moves: Vec<Moved>,
     /// The slice entries this request found to stand, by asof and entry: proved once, however many readers cite one.
     proved: HashMap<(String, String), Proved>,
+    /// What a frame opened to look at an input that is pending, for when it looks again: the input's receipt by hash, and
+    /// the cells of a list read at given ones by entry. At most one for each frame on the stack.
+    waiting: HashMap<String, Arc<Parsed>>,
+    waiting_given: HashMap<String, Given>,
     /// The cells that could not be proved without evaluating them (see [`Frame::prove`]), by asof and cell id.
     unproved: HashMap<String, HashSet<String>>,
     /// The slices the request read fresh, by entry: their manifests and member-set rows are
@@ -718,6 +722,8 @@ impl<'e> Req<'e> {
             backfill: Vec::new(),
             moves: Vec::new(),
             proved: HashMap::new(),
+            waiting: HashMap::new(),
+            waiting_given: HashMap::new(),
             unproved: HashMap::new(),
             slice_reads: BTreeMap::new(),
             written: 0,
@@ -1911,9 +1917,14 @@ impl<'e> Req<'e> {
 
     /// Whether input receipt `h` of a version made as of `reader` still answers as of the asof.
     fn check_input(&mut self, h: &str, asof: &str, reader: &str) -> Result<Check, EngineError> {
-        let Some(input) = self.receipt(h)? else { return Ok(Check::Differs) };
+        let held = self.waiting.remove(h);
+        let Some(input) = (if held.is_some() { held } else { self.receipt(h)? }) else { return Ok(Check::Differs) };
         let r = &input.receipt;
-        self.check_use(r.cell(), &r.cell().id(), h, r.value(), None, asof, reader)
+        let check = self.check_use(r.cell(), &r.cell().id(), h, r.value(), None, asof, reader)?;
+        if matches!(check, Check::Pending(_) | Check::Prove(_)) {
+            self.waiting.insert(h.to_string(), input);
+        }
+        Ok(check)
     }
 
     /// Whether `cell`, its name resolving to its function, gives receipt `h` or value `value`
@@ -2014,11 +2025,17 @@ impl<'e> Req<'e> {
         };
         let Ok(m) = Manifest::from_json(&bytes) else { return Ok(Check::Differs) };
         let slice = Arc::new(m.slice().clone());
-        let given = match self.given_members(entry, &m, row.as_ref())? {
-            Ok(given) => given,
-            Err(()) => return Ok(Check::Differs),
+        let given = match self.waiting_given.remove(entry) {
+            Some(given) => Some(given),
+            None => match self.given_members(entry, &m, row.as_ref())? {
+                Ok(given) => given,
+                Err(()) => return Ok(Check::Differs),
+            },
         };
         let check = self.check_slice(entry, &slice, given.as_ref(), None, asof)?;
+        if let (Check::Prove(_), Some(given)) = (&check, given) {
+            self.waiting_given.insert(entry.to_string(), given);
+        }
         let Check::Same(Rd::Slice(now), name, hash) = check else { return Ok(check) };
         if now.entry == entry {
             return Ok(Check::Same(Rd::Slice(now), name, hash));

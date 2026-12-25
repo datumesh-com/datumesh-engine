@@ -2,6 +2,16 @@
 
 All notable changes to `datumesh-engine`.
 
+## Unreleased
+
+**Repaired: a figure kept because its value came out equal could be served for good after its new inputs changed.** With
+`if a then b else c`: `a` changes, `b` and `c` are equal, so the stored version is kept; its lineage check was moved with the
+functions the version was first computed from, and a later change of `c` was not seen, by the version or by any above it. The same
+for a figure two or more levels above one that caught another cell's fault (`otherwise`), once that fault ended. A check is now
+moved only when it names everything the new proof rested on, and a caught fault gives its lineage to what rests on it. Seen with
+functions of different signatures, a question between the two changes, and a process that did not see the first. Datumesh 0.7.1
+has it. **Checks already moved wrongly stay in the store**: they need a store that no longer trusts them.
+
 ## 0.8.1 (2026-12-22)
 
 Patch: the stale read (datumesh-local 0.7.1, item 1). A long-lived process whose memo held an input that another

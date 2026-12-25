@@ -167,6 +167,9 @@ pub(crate) struct FaultAns {
     pub(crate) faulted: Vec<String>,
     /// Whether the memo may keep it.
     pub(crate) memo: bool,
+    /// The lineage of the fault, as an answer's (see [`Lin`]): a value that rests on the fault, caught, rests on it
+    /// too. None when it is not known.
+    pub(crate) lin: Option<Lin>,
 }
 
 impl FaultAns {
@@ -350,8 +353,11 @@ struct Frame {
     /// now. None when the store has no horizon (or the request stores nothing).
     seq0: Option<i64>,
     /// The stored version this frame found has no lineage check row (store 0.7.4): a recheck that keeps it
-    /// queues the row (see [`Req::queue_backfill`]).
+    /// queues the row (see [`Req::keep_check`]).
     unchecked: bool,
+    /// The lineage of the check row of the stored version this frame found, when it has one: the check moves only when
+    /// it names what the proof rested on (see [`Req::keep_check`]).
+    held: Option<datumesh_store::Lineage>,
 }
 
 /// One request: its asof, its clock reading, and what it has answered so far.
@@ -439,6 +445,41 @@ struct Facts {
     lin: Option<Lin>,
 }
 
+impl Facts {
+    /// Adds what the caught faults `deps` rest on: the names, the time they hold until and the lineage. A value that a
+    /// runtime gives in place of a fault (`otherwise`) changes when the fault does.
+    fn rest_on_faults(&mut self, deps: &[Arc<FaultAns>]) {
+        for d in deps {
+            if let Some(h) = &d.hi {
+                if self.hi.as_ref().is_none_or(|x| h < x) {
+                    self.hi = Some(h.clone());
+                }
+            }
+            if d.names.keys().any(|k| !self.names.contains_key(k)) {
+                let m = Arc::make_mut(&mut self.names);
+                for (k, v) in d.names.iter() {
+                    m.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            join_lin(&mut self.lin, d.lin.as_ref());
+        }
+    }
+}
+
+/// Whether the check with the lineage `held` sees every change that one with `now` would: it names every stored
+/// function, host and input licence of `now`, and every function name with the same function.
+fn names_all(held: &datumesh_store::Lineage, now: &datumesh_store::Lineage) -> bool {
+    let has = |all: &[String], some: &[String]| {
+        let all: HashSet<&String> = all.iter().collect();
+        some.iter().all(|x| all.contains(x))
+    };
+    let bound: HashMap<&String, &String> = held.names.iter().zip(&held.name_fns).collect();
+    has(&held.fns, &now.fns)
+        && has(&held.hosts, &now.hosts)
+        && has(&held.input_licences, &now.input_licences)
+        && now.names.iter().zip(&now.name_fns).all(|(n, h)| bound.get(n) == Some(&h))
+}
+
 /// How an evaluated answer is kept.
 struct How {
     /// Asof-dependent: its receipt's asof is the evaluation asof, and it holds there only.
@@ -450,6 +491,10 @@ struct How {
     /// A further asof candidate: where a fault a read returned holds from, and the latest
     /// time `asof_compare` found at or before the asof.
     known: Option<String>,
+    /// The faulted cells read, whose faults the runtime caught: the value rests on what they rest on.
+    caught: Vec<Arc<FaultAns>>,
+    /// Whether what the value rests on is known: not when a slice read had a member without a value.
+    traced: bool,
 }
 
 fn store_err(op: &'static str) -> impl Fn(datumesh_store::Error) -> EvalError {
@@ -801,6 +846,7 @@ impl<'e> Req<'e> {
             floor: 0,
             seq0: None,
             unchecked: false,
+            held: None,
         }];
         let mut on_stack: HashSet<String> = HashSet::from([key(&root.asof, &root.id)]);
         loop {
@@ -834,6 +880,7 @@ impl<'e> Req<'e> {
                     floor: 0,
                     seq0: None,
                     unchecked: false,
+                    held: None,
                 });
                 continue;
             }
@@ -1109,6 +1156,7 @@ impl<'e> Req<'e> {
             Err(e) => return Err(StoreError::new("held_check", e).into()),
         };
         f.unchecked = version.is_some() && check.is_none();
+        f.held = check.as_ref().map(|c| c.lineage.clone());
         f.state = match version {
             Some(v) => {
                 let cand = self.eng.parsed(&v.receipt_hash, &bytes)?;
@@ -1295,44 +1343,50 @@ impl<'e> Req<'e> {
         Ok(true)
     }
 
-    /// Records that the stored version `r` of frame `f`'s cell was found fresh at the frame's horizon
-    /// (a recheck that found it equal moves its check: one row, nothing signed). Only a current read
-    /// records; a store without checks records nothing.
-    fn record_checked(&self, f: &Frame, r: &datumesh_core::Receipt) -> Result<(), EngineError> {
-        let Some(seq) = f.seq0 else { return Ok(()) };
-        if !self.current || self.scope.is_some() {
-            return Ok(());
-        }
-        match self.eng.store.record_checked(&f.id, r.tx(), r.asof(), seq, &f.asof) {
-            Ok(()) | Err(datumesh_store::Error::Unsupported(_)) => Ok(()),
-            Err(e) => Err(StoreError::new("record_checked", e).into()),
-        }
-    }
-
-    /// Queues the lineage check of the stored version `r`, which frame `f` kept on a recheck (it validated, or
-    /// early cutoff kept it), when the version has none: built as the computation builds it ([`Req::check_for`]),
-    /// born at the frame's horizon, and written by the flush. Nothing for a read as of a past time or a scenario,
-    /// nor where `check_for` gives none (a dependent or scoped cell, a lineage not known).
-    fn queue_backfill(
+    /// Keeps the lineage check of the stored version `r`, which frame `f` found to stand (it validated, or early cutoff
+    /// kept it): only for a current read.
+    ///
+    /// The check is moved to the frame's horizon only when it names everything this proof rested on. A version kept
+    /// because its value came out equal keeps the receipt of the inputs it was first computed from, though it now rests
+    /// on others (`if a then b else c`, `a` changed, `b` and `c` equal): moved with the lineage it was born with, the
+    /// check would not see a change of the new inputs, and the version, and every version above it, would be served
+    /// for good. Where a name is missing the check stays as it is: what changed keeps it from being fresh, so later
+    /// requests walk, which is right however often.
+    ///
+    /// A version without a check gets the one the computation would have written ([`Req::check_for`]), by the flush.
+    fn keep_check(
         &mut self,
         f: &Frame,
         r: &datumesh_core::Receipt,
-        lin: Option<&Lin>,
-        names: &Names,
+        facts: &Facts,
         licences: &[String],
         dependent: bool,
-    ) {
-        if !f.unchecked || !self.current || self.scope.is_some() {
-            return;
+    ) -> Result<(), EngineError> {
+        if !self.current || self.scope.is_some() {
+            return Ok(());
         }
-        if let Some(check) = Self::check_for(f, lin, names, licences, dependent, false) {
-            self.backfill.push(Backfill {
-                cell_id: f.id.clone(),
-                tx: r.tx().to_string(),
-                asof: r.asof().to_string(),
-                hash: r.hash().to_string(),
-                check,
-            });
+        let Some(check) = Self::check_for(f, facts.lin.as_ref(), &facts.names, licences, dependent, false) else {
+            return Ok(());
+        };
+        let Some(held) = &f.held else {
+            if f.unchecked {
+                self.backfill.push(Backfill {
+                    cell_id: f.id.clone(),
+                    tx: r.tx().to_string(),
+                    asof: r.asof().to_string(),
+                    hash: r.hash().to_string(),
+                    check,
+                });
+            }
+            return Ok(());
+        };
+        let (lineage, seq, at) = check;
+        if !names_all(held, &lineage) {
+            return Ok(());
+        }
+        match self.eng.store.record_checked(&f.id, r.tx(), r.asof(), seq, &at) {
+            Ok(()) | Err(datumesh_store::Error::Unsupported(_)) => Ok(()),
+            Err(e) => Err(StoreError::new("record_checked", e).into()),
         }
     }
 
@@ -1415,12 +1469,9 @@ impl<'e> Req<'e> {
         }
         let facts = self.facts(&read, names);
         let r = &cand.receipt;
-        self.record_checked(f, r)?;
-        if f.unchecked {
-            let licences = self.licences(&read)?;
-            let dependent = self.asof_dependent(f);
-            self.queue_backfill(f, r, facts.lin.as_ref(), &facts.names, &licences, dependent);
-        }
+        let licences = self.licences(&read)?;
+        let dependent = self.asof_dependent(f);
+        self.keep_check(f, r, &facts, &licences, dependent)?;
         Ok(Step::Done(Done::Value(self.kept(
             f,
             facts,
@@ -2049,6 +2100,8 @@ impl<'e> Req<'e> {
             computed: !faulted && !at_read && !(asof_read && !declared),
             memo: !faulted,
             known: Some(if faulted { fault_known.max(compared) } else { compared }),
+            caught: fault_deps,
+            traced: !unmemo,
         };
         let ans = self.answer_with(f, cand, value, &read, names, how)?;
         Ok(Step::Done(Done::Value(ans)))
@@ -2069,22 +2122,11 @@ impl<'e> Req<'e> {
         latest: Option<&str>,
         memo: bool,
     ) -> Result<Arc<FaultAns>, EngineError> {
-        let mut faulted = Vec::with_capacity(deps.len());
-        for d in deps {
-            facts.memo &= d.memo;
-            if let Some(h) = &d.hi {
-                if facts.hi.as_ref().is_none_or(|x| h < x) {
-                    facts.hi = Some(h.clone());
-                }
-            }
-            if d.names.keys().any(|k| !facts.names.contains_key(k)) {
-                let m = Arc::make_mut(&mut facts.names);
-                for (k, v) in d.names.iter() {
-                    m.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-            }
-            faulted.push(d.id.clone());
-        }
+        facts.memo &= deps.iter().all(|d| d.memo);
+        facts.rest_on_faults(deps);
+        let faulted: Vec<String> = deps.iter().map(|d| d.id.clone()).collect();
+        // Not known where the fault holds as of its asof only, or rests on what is no cell's.
+        let lin = if latest.is_some() && memo { facts.lin.clone() } else { None };
         let (known, lo, hi) = match latest {
             None => (f.asof.clone(), f.asof.clone(), Some(just_after(&f.asof))),
             Some(latest) => {
@@ -2106,6 +2148,7 @@ impl<'e> Req<'e> {
             inputs: facts.inputs,
             faulted,
             memo: memo && facts.memo,
+            lin,
         }))
     }
 
@@ -2122,6 +2165,10 @@ impl<'e> Req<'e> {
         how: How,
     ) -> Result<Arc<Ans>, EngineError> {
         let mut facts = self.facts(read, own);
+        facts.rest_on_faults(&how.caught);
+        if !how.traced {
+            facts.lin = None;
+        }
         if let Some(k) = &how.known {
             if *k > facts.latest {
                 facts.latest = k.clone();
@@ -2164,10 +2211,10 @@ impl<'e> Req<'e> {
             }
         }
         if let Some(p) = existing {
-            // The stored version stands for this answer: its check is moved as a recheck's is.
-            if cand.as_ref().is_some_and(|c| c.receipt.hash() == p.receipt.hash()) {
-                self.record_checked(f, &p.receipt)?;
-                self.queue_backfill(f, &p.receipt, facts.lin.as_ref(), &facts.names, &licences, how.dependent);
+            // The stored version stands for this answer: its check is moved as a recheck's is, when this evaluation is
+            // one a check can speak for (as for a new version below).
+            if how.computed && cand.as_ref().is_some_and(|c| c.receipt.hash() == p.receipt.hash()) {
+                self.keep_check(f, &p.receipt, &facts, &licences, how.dependent)?;
             }
             let r = &p.receipt;
             return Ok(Arc::new(Ans {

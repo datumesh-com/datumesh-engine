@@ -168,6 +168,7 @@ pub struct datumesh_engine::Budget
 impl datumesh_engine::Budget
 pub fn datumesh_engine::Budget::charge(&mut self, u64) -> core::result::Result<(), datumesh_engine::EvalError>
 pub fn datumesh_engine::Budget::is_exhausted(&self) -> bool
+pub fn datumesh_engine::Budget::is_out_of_fuel(&self) -> bool
 pub fn datumesh_engine::Budget::limit(&self) -> u64
 pub fn datumesh_engine::Budget::new(u64) -> datumesh_engine::Budget
 pub fn datumesh_engine::Budget::remaining(&self) -> u64

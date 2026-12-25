@@ -37,6 +37,10 @@ pub(crate) const MIN_INSTANT: &str = "0001-01-01T00:00:00.000000Z";
 /// The latest instant.
 const MAX_INSTANT: &str = "9999-12-31T23:59:59.999999Z";
 
+/// The `seen_seq` of the member-set row of a slice read at given cells ([`SliceRead::given`]), which says so: a slice over
+/// a computed function has none of its own (0, for one read by its extent), and is never reused by its row.
+const GIVEN: i64 = 1;
+
 /// The most receipts a request stores in one transaction: what another writer waits for.
 const RECEIPTS_AT_ONCE: usize = 256;
 
@@ -1642,16 +1646,19 @@ impl<'e> Req<'e> {
     /// Whether the slice entry `entry` of a version (its manifest from the store) has the
     /// same members, or members with the same values, as of `asof`.
     fn check_entry(&mut self, entry: &str, asof: &str) -> Result<Check, EngineError> {
-        if let Some(check) = self.reuse_entry(entry, asof)? {
-            return Ok(check);
+        // A scenario never reuses a row.
+        let row = if self.scope.is_some() { None } else { self.member_set(entry)? };
+        if let Some(row) = &row {
+            if let Some(check) = self.reuse_entry(entry, row, asof)? {
+                return Ok(check);
+            }
         }
         let Some(bytes) = self.eng.store.manifest(entry) else {
             // No manifest held (MemberSetOnly, or stored before 0.6.2 under another policy): the
             // member-set row gives the slice; its members are read again, and the version stands
             // when they are the same set (the reuse without a member read is G3, not yet made).
-            let Some(row) = self.eng.store.member_set(entry).map_err(|e| StoreError::new("member_set", e))? else {
-                return Ok(Check::Differs);
-            };
+            let row = if row.is_some() { row } else { self.member_set(entry)? };
+            let Some(row) = row else { return Ok(Check::Differs) };
             let Ok(slice) = Slice::from_json(&row.slice) else { return Ok(Check::Differs) };
             let slice = Arc::new(slice);
             return match self.check_slice(entry, &slice, None, None, asof)? {
@@ -1663,7 +1670,7 @@ impl<'e> Req<'e> {
         };
         let Ok(m) = Manifest::from_json(&bytes) else { return Ok(Check::Differs) };
         let slice = Arc::new(m.slice().clone());
-        let given = match self.given_members(&m)? {
+        let given = match self.given_members(entry, &m, row.as_ref())? {
             Ok(given) => given,
             Err(()) => return Ok(Check::Differs),
         };
@@ -1688,17 +1695,34 @@ impl<'e> Req<'e> {
         Ok(if same_members(&old, &now) { Check::Same(Rd::Slice(now), name, hash) } else { Check::Differs })
     }
 
+    /// The member-set row of a slice entry.
+    fn member_set(&self, entry: &str) -> Result<Option<datumesh_store::MemberSet>, EngineError> {
+        Ok(self.eng.store.member_set(entry).map_err(|e| StoreError::new("member_set", e))?)
+    }
+
     /// The cells to look at again for the manifest `m` of a slice over a computed function: `None` when they are its
-    /// extent's (as many as it has members; a stored function's too), else those of its members, which the runtime gave.
-    /// An error: a member's receipt is not held.
+    /// extent's (as many as it has members, and its `row` does not say they were given; a stored function's too), else
+    /// those of its members, which the runtime gave. An error: a member's receipt is not held.
     #[allow(clippy::type_complexity)]
-    fn given_members(&mut self, m: &Manifest) -> Result<Result<Option<Given>, ()>, EngineError> {
+    fn given_members(
+        &mut self,
+        entry: &str,
+        m: &Manifest,
+        row: Option<&datumesh_store::MemberSet>,
+    ) -> Result<Result<Option<Given>, ()>, EngineError> {
         let slice = m.slice();
         let Some(desc) = self.eng.descriptor_of(slice.fn_hash())? else { return Ok(Ok(None)) };
         let Some(Spec::Cells { pattern }) = spec_of(slice).filter(|_| desc.lang != STORED) else { return Ok(Ok(None)) };
         let extent = extent_cells(&slice.function_name(), slice.fn_hash(), &desc, &pattern);
         if extent.is_ok_and(|cells| cells.len() == m.members().len()) {
-            return Ok(Ok(None));
+            let given = match row {
+                Some(row) => row.seen_seq == GIVEN,
+                // Not looked at yet in a scenario.
+                None => self.member_set(entry)?.is_some_and(|row| row.seen_seq == GIVEN),
+            };
+            if !given {
+                return Ok(Ok(None));
+            }
         }
         let mut cells = Vec::with_capacity(m.members().len());
         for h in m.members() {
@@ -1714,13 +1738,12 @@ impl<'e> Req<'e> {
     /// is not marked 0 (a change was recorded after its asof when it was read). The shell carries
     /// the row's licences and reads no member; it is never memoised nor written. `None`: the caller
     /// reads the members.
-    fn reuse_entry(&mut self, entry: &str, asof: &str) -> Result<Option<Check>, EngineError> {
-        if self.scope.is_some() {
-            return Ok(None);
-        }
-        let Some(row) = self.eng.store.member_set(entry).map_err(|e| StoreError::new("member_set", e))? else {
-            return Ok(None);
-        };
+    fn reuse_entry(
+        &mut self,
+        entry: &str,
+        row: &datumesh_store::MemberSet,
+        asof: &str,
+    ) -> Result<Option<Check>, EngineError> {
         if row.seen_seq <= 0 || asof < row.asof.as_str() {
             return Ok(None);
         }
@@ -3047,7 +3070,7 @@ impl<'e> Req<'e> {
             // The members' distinct licences (G3): from their receipts, as the rule reads them.
             let mut row = datumesh_store::MemberSet::from_manifest(set, s.tx.as_deref(), &s.asof);
             row.licences = self.slice_licences(&s)?.to_vec();
-            row.seen_seq = s.seen_seq;
+            row.seen_seq = if s.given { GIVEN } else { s.seen_seq };
             self.eng.store.put_member_set(&row).map_err(|e| StoreError::new("put_member_set", e))?;
             // Each put has committed.
             s.recorded.store(true, Ordering::Release);

@@ -25,7 +25,7 @@ use crate::check::{check_args, valid_args};
 use crate::engine::{Engine, ManifestPolicy, STORED};
 use crate::error::{EngineError, EvalError, StoreError};
 use crate::memo::Entry;
-use crate::runtime::{Budget, FnBinding, Input, Inputs, Member, Pattern, SlicePattern};
+use crate::runtime::{Budget, FnBinding, Input, Inputs, Member, Pattern, ReceiptTerms, SlicePattern};
 use crate::sign::receipt_json;
 use crate::size::{args as args_bytes, text};
 use crate::slice::{cells_slice, extent_cells, holds, spec_of, versions_slice, Given, Spec};
@@ -459,6 +459,12 @@ struct Frame {
     unsigned: bool,
     /// Cells to evaluate before the frame steps again, last first.
     pending: Vec<Pend>,
+    /// The frame's cell is to be proved from what is held, itself and all below it, and never evaluated: a cell that a
+    /// version read at given places, which its function may not ask for any more. One that cannot be proved, for whatever
+    /// reason, leaves the version to be judged as if it differed: its function runs and asks for its own cells.
+    prove: bool,
+    /// The pending cells are to be proved, though the frame's own may be evaluated.
+    proving: bool,
     /// The fuel of the frame's last suspended attempt: its next one charges at least as much.
     floor: u64,
     /// The order number horizon (store 0.7.4) taken before the frame first read anything it could
@@ -494,6 +500,8 @@ pub(crate) struct Req<'e> {
     moves: Vec<Moved>,
     /// The slice entries this request found to stand, by asof and entry: proved once, however many readers cite one.
     proved: HashMap<(String, String), Proved>,
+    /// The cells that could not be proved without evaluating them (see [`Frame::prove`]), by asof and cell id.
+    unproved: HashMap<String, HashSet<String>>,
     /// The slices the request read fresh, by entry: their manifests and member-set rows are
     /// written by [`Req::flush`] under the engine's manifest policy.
     slice_reads: BTreeMap<String, Arc<SliceRead>>,
@@ -545,6 +553,8 @@ enum Check {
     /// The same: the read, the name it relied on (none for a pinned read) and its function hash.
     Same(Rd, Option<(String, Option<String>)>, String),
     Pending(Vec<Pend>),
+    /// Cells the version read at given places, not answered yet: to be proved, never evaluated (see [`Frame::prove`]).
+    Prove(Vec<Pend>),
     Differs,
 }
 
@@ -572,6 +582,10 @@ enum Step {
     Again,
     Done(Done),
     Push(Vec<Pend>),
+    /// Cells to prove before the frame steps again (see [`Frame::prove`]).
+    Prove(Vec<Pend>),
+    /// The frame's cell, one to be proved, was not.
+    Unproved,
 }
 
 /// The facts an answer derives from what it read.
@@ -704,6 +718,7 @@ impl<'e> Req<'e> {
             backfill: Vec::new(),
             moves: Vec::new(),
             proved: HashMap::new(),
+            unproved: HashMap::new(),
             slice_reads: BTreeMap::new(),
             written: 0,
             publishers: HashMap::new(),
@@ -1106,6 +1121,8 @@ impl<'e> Req<'e> {
             state,
             unsigned,
             pending: Vec::new(),
+            prove: false,
+            proving: false,
             floor: 0,
             seq0: None,
             unchecked: false,
@@ -1113,9 +1130,22 @@ impl<'e> Req<'e> {
         }];
         let mut on_stack: HashSet<String> = HashSet::from([key(&root.asof, &root.id)]);
         loop {
+            let depth = stack.len();
             let Some(top) = stack.last_mut() else { return Ok(Ended::Done) };
             if let Some(p) = top.pending.pop() {
                 if self.done_at(&p.asof, &p.id).is_some() {
+                    continue;
+                }
+                let prove = top.prove || top.proving;
+                // Neither a cycle nor the depth nor the cost of what may not be wanted any more is the question's.
+                if prove
+                    && (self.is_unproved(&p)
+                        || on_stack.contains(&key(&p.asof, &p.id))
+                        || depth >= self.eng.depth_limit
+                        || self.budget.past_half_work())
+                {
+                    top.pending.clear();
+                    self.unproved.entry(p.asof).or_default().insert(p.id);
                     continue;
                 }
                 if on_stack.contains(&key(&p.asof, &p.id)) {
@@ -1140,6 +1170,8 @@ impl<'e> Req<'e> {
                     state: State::Start,
                     unsigned: false,
                     pending: Vec::new(),
+                    prove,
+                    proving: false,
                     floor: 0,
                     seq0: None,
                     unchecked: false,
@@ -1147,12 +1179,17 @@ impl<'e> Req<'e> {
                 });
                 continue;
             }
-            let step = match top.state {
-                State::Start => self.start_frame(top)?,
-                State::Recheck { .. } => self.recheck_frame(top)?,
-                State::FromStore => self.store_frame(top)?,
-                State::Validate { .. } => self.validate_frame(top)?,
-                State::Eval { .. } => self.eval_frame(top)?,
+            let evaluating = matches!(top.state, State::Eval { .. });
+            let step = match (top.prove, evaluating) {
+                (false, _) => self.step_frame(top)?,
+                (true, true) => Step::Unproved,
+                (true, false) => match self.step_frame(top) {
+                    Ok(Step::Push(list) | Step::Prove(list)) if list.iter().any(|p| self.is_unproved(p)) => {
+                        Step::Unproved
+                    }
+                    Ok(step) => step,
+                    Err(_) => Step::Unproved,
+                },
             };
             match step {
                 Step::Again => {}
@@ -1179,10 +1216,44 @@ impl<'e> Req<'e> {
                     list.reverse();
                     if let Some(top) = stack.last_mut() {
                         top.pending = list;
+                        top.proving = false;
+                    }
+                }
+                Step::Prove(mut list) => {
+                    list.reverse();
+                    if let Some(top) = stack.last_mut() {
+                        top.pending = list;
+                        top.proving = true;
+                    }
+                }
+                Step::Unproved => {
+                    if let Some(f) = stack.pop() {
+                        on_stack.remove(&key(&f.asof, &f.id));
+                        self.unproved.entry(f.asof).or_default().insert(f.id);
+                        // One is enough: what read it is not proved either.
+                        if let Some(parent) = stack.last_mut() {
+                            parent.pending.clear();
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// One step of a frame.
+    fn step_frame(&mut self, f: &mut Frame) -> Result<Step, EngineError> {
+        match f.state {
+            State::Start => self.start_frame(f),
+            State::Recheck { .. } => self.recheck_frame(f),
+            State::FromStore => self.store_frame(f),
+            State::Validate { .. } => self.validate_frame(f),
+            State::Eval { .. } => self.eval_frame(f),
+        }
+    }
+
+    /// Whether the request tried to prove the cell and could not.
+    fn is_unproved(&self, p: &Pend) -> bool {
+        self.unproved.get(&p.asof).is_some_and(|ids| ids.contains(&p.id))
     }
 
     /// A scenario's answer for `cell` (its descriptor `desc`) as of the request's asof. Before
@@ -1350,6 +1421,7 @@ impl<'e> Req<'e> {
                     *idx += 1;
                 }
                 Check::Pending(list) => return Ok(Step::Push(list)),
+                Check::Prove(list) => return Ok(Step::Prove(list)),
                 Check::Differs => {
                     f.state = State::FromStore;
                     return Ok(Step::Again);
@@ -1791,6 +1863,7 @@ impl<'e> Req<'e> {
                     *idx += 1;
                 }
                 Check::Pending(list) => return Ok(Step::Push(list)),
+                Check::Prove(list) => return Ok(Step::Prove(list)),
                 Check::Differs => {
                     f.state = State::Eval { cand: Some(cand) };
                     return Ok(Step::Again);
@@ -2093,9 +2166,12 @@ impl<'e> Req<'e> {
         let now = match self.slice_at(&name, slice.clone(), desc, spec, given, asof).map_err(fail)? {
             SliceOutcome::Ready(s) => s,
             // Of given cells, none is evaluated for a check: the list may have changed, and an old cell that the runtime
-            // would not ask for any more must not fail the request. The function runs instead, and asks for its own; a
-            // version of the same value is kept.
-            SliceOutcome::Pending(_) if given.is_some() => return Ok(Check::Differs),
+            // would not ask for any more must neither fail the request nor cost an evaluation. They are proved from what is
+            // held; when one cannot be, the function runs instead, and asks for its own; a version of the same value is kept.
+            SliceOutcome::Pending(list) if given.is_some() => {
+                let differs = list.iter().any(|p| self.is_unproved(p));
+                return Ok(if differs { Check::Differs } else { Check::Prove(list) });
+            }
             SliceOutcome::Pending(list) => return Ok(Check::Pending(list)),
             SliceOutcome::Absent(..) => return Ok(Check::Differs),
         };
@@ -3810,6 +3886,17 @@ fn instant_arg(s: &str, what: &str) -> Result<(), EvalError> {
 }
 
 impl Inputs for Reader<'_, '_> {
+    fn receipt_terms(&mut self, receipt: &str) -> Result<Option<ReceiptTerms>, EvalError> {
+        let found = self.req.receipt(receipt).map_err(|e| match e {
+            EngineError::Store(e) => EvalError::Store(e),
+            e => EvalError::Runtime(e.to_string()),
+        })?;
+        Ok(found.map(|p| ReceiptTerms {
+            licence: p.receipt.licence().to_string(),
+            signer_host: p.receipt.signer_host().to_string(),
+        }))
+    }
+
     fn read(&mut self, fn_name: &str, args: &Args) -> Result<Scalar, EvalError> {
         self.read_cell(fn_name, args).map(|i| i.value)
     }

@@ -137,6 +137,16 @@ impl FnBinding {
     }
 }
 
+/// What a receipt says of its use ([`Inputs::receipt_terms`]). Provisional.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiptTerms {
+    /// Its licence.
+    pub licence: String,
+    /// The host whose key signed it.
+    pub signer_host: String,
+}
+
 /// How a runtime reads the cells its function depends on, and the evaluation's asof.
 ///
 /// Every read checks that the function read is in the descriptor's `inputs`
@@ -220,6 +230,17 @@ pub trait Inputs {
     fn read_pinned(&mut self, fn_name: &str, fn_hash: &str, args: &Args) -> Result<Input, EvalError> {
         let _ = (fn_name, fn_hash, args);
         Err(EvalError::Runtime("these inputs offer no pinned reads".into()))
+    }
+
+    /// The licence and the signer's host of the receipt `receipt` (its hash), one that a read gave: from the engine's own
+    /// reading of it, so that a runtime that judges its inputs by them opens no receipt. `None` when the store does not
+    /// hold it (an answer the request has just signed). Free: no fuel, no input, and nothing of the answer rests on it.
+    /// Provisional.
+    ///
+    /// Provided: `None` (an `Inputs` that does not offer it).
+    fn receipt_terms(&mut self, receipt: &str) -> Result<Option<ReceiptTerms>, EvalError> {
+        let _ = receipt;
+        Ok(None)
     }
 
     /// The binding of `fn_name` as of the evaluation's asof, or as of `at`: its function hash,
@@ -396,6 +417,12 @@ impl Budget {
 
     pub(crate) fn exhausted(&self) -> Exhausted {
         self.lock().exhausted
+    }
+
+    /// Whether more than half of the request's work is done.
+    pub(crate) fn past_half_work(&self) -> bool {
+        let m = self.lock();
+        m.work > m.work_limit / 2
     }
 
     pub(crate) fn work_limit(&self) -> u64 {

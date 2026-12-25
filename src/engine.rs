@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use datumesh_core::{
@@ -300,6 +300,7 @@ impl EngineBuilder {
             memo_through: AtomicI64::new(MEMO_THROUGH_UNKNOWN),
             descriptors: Cache::new(DESCRIPTOR_CACHE),
             receipts: Cache::weighed(RECEIPT_CACHE, self.kept_bytes / RECEIPT_SHARE, Parsed::weight),
+            receipts_parsed: AtomicU64::new(0),
             asof_dependent: Cache::new(DESCRIPTOR_CACHE),
             evaluator: Mutex::new(()),
         })
@@ -339,6 +340,8 @@ pub struct Engine {
     pub(crate) descriptors: Cache<Arc<FunctionDescriptor>>,
     /// Parsed receipts by hash (immutable: content-addressed).
     pub(crate) receipts: Cache<Arc<Parsed>>,
+    /// How many receipts were parsed from the store's bytes.
+    receipts_parsed: AtomicU64,
     /// Whether a function is asof-dependent, by function hash: a pure function of the
     /// descriptor, which a runtime may take long to derive (it is asked on every frame).
     pub(crate) asof_dependent: Cache<bool>,
@@ -667,8 +670,15 @@ impl Engine {
             return Ok(p);
         }
         let p = Arc::new(parse_stored(hash, bytes)?);
+        self.receipts_parsed.fetch_add(1, Ordering::Relaxed);
         self.receipts.insert(hash.to_string(), p.clone());
         Ok(p)
+    }
+
+    /// How many receipts the engine has parsed from the store's bytes since it was built.
+    #[cfg(feature = "native-test")]
+    pub fn receipts_parsed(&self) -> u64 {
+        self.receipts_parsed.load(Ordering::Relaxed)
     }
 
     /// The value of `cell` as of `asof`, evaluated (a computed cell's function is run, not

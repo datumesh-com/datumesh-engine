@@ -15,6 +15,14 @@ has it. **Checks already moved wrongly stay in the store**: they need a store th
 **The checks of figures proved again are written together**, up to 256 in a transaction, instead of a commit for each, also when the
 question ends in an error (requires datumesh-store 0.8.3). A list that several figures of a question read is proved once in it.
 
+**After one changed cell, a figure over a list read at given cells is proved, not worked out again.** Its members not yet answered are
+proved from what is held, at any depth, before the figure above them is judged; until now a member not yet answered counted as a
+difference, and the function ran. Nothing is evaluated for it: a member that cannot be proved ends the proving, and the function runs
+and asks for its own cells.
+
+**The memory of opened receipts keeps what is in use**: it goes in two halves in place of emptying itself when full. New, provisional:
+`Inputs::receipt_terms(hash)`, the licence and signer's host of a receipt that a read gave, for a runtime that judges its inputs by them.
+
 **A what-if says which lists it does not reach** (provisional): `ScenarioAnswer::not_reached`, a `NotReached` for each list of a stored
 function that the figure read and no override names, though a cell the scenario adds or gives a value belongs to it (`not_added`), or
 one it takes out of another list still stands in it (`not_removed`). A slice override changes the one slice it names (SPEC 5.9); a sum

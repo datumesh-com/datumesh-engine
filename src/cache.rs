@@ -5,13 +5,22 @@ use std::sync::{Arc, Mutex};
 
 use datumesh_core::Receipt;
 
-/// A map from a hash to a value that never changes for that hash; when it holds `capacity`
-/// entries, or values of `max_bytes` by its estimate, it starts afresh.
+/// A map from a hash to a value that never changes for that hash. It holds at most `capacity` entries, and values of at
+/// most `max_bytes` by its estimate, in two halves: when the younger is full, the older one goes and the younger takes its
+/// place; a value found in the older one moves to the younger. So what is in use stays.
 pub(crate) struct Cache<V> {
-    map: Mutex<(HashMap<String, V>, usize)>,
+    halves: Mutex<Halves<V>>,
+    /// The entries and bytes of a half.
     capacity: usize,
     max_bytes: usize,
     weight: fn(&V) -> usize,
+}
+
+struct Halves<V> {
+    young: HashMap<String, V>,
+    /// The bytes of the younger half.
+    bytes: usize,
+    old: HashMap<String, V>,
 }
 
 impl<V: Clone> Cache<V> {
@@ -20,26 +29,35 @@ impl<V: Clone> Cache<V> {
     }
 
     pub(crate) fn weighed(capacity: usize, max_bytes: usize, weight: fn(&V) -> usize) -> Cache<V> {
-        Cache { map: Mutex::new((HashMap::new(), 0)), capacity, max_bytes, weight }
+        let halves = Mutex::new(Halves { young: HashMap::new(), bytes: 0, old: HashMap::new() });
+        Cache { halves, capacity: capacity.div_ceil(2), max_bytes: max_bytes / 2, weight }
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<V> {
-        self.map.lock().unwrap_or_else(|p| p.into_inner()).0.get(key).cloned()
+        let mut h = self.halves.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(v) = h.young.get(key) {
+            return Some(v.clone());
+        }
+        let (key, v) = h.old.remove_entry(key)?;
+        self.put(&mut h, key, v.clone());
+        Some(v)
     }
 
     pub(crate) fn insert(&self, key: String, value: V) {
+        self.put(&mut self.halves.lock().unwrap_or_else(|p| p.into_inner()), key, value);
+    }
+
+    fn put(&self, h: &mut Halves<V>, key: String, value: V) {
         let w = (self.weight)(&value);
-        let mut guard = self.map.lock().unwrap_or_else(|p| p.into_inner());
-        let (m, bytes) = &mut *guard;
         if w > self.max_bytes {
             return;
         }
-        if m.len() >= self.capacity || bytes.saturating_add(w) > self.max_bytes {
-            m.clear();
-            *bytes = 0;
+        if h.young.len() >= self.capacity || h.bytes.saturating_add(w) > self.max_bytes {
+            h.old = std::mem::take(&mut h.young);
+            h.bytes = 0;
         }
-        if m.insert(key, value).is_none() {
-            *bytes += w;
+        if h.young.insert(key, value).is_none() {
+            h.bytes += w;
         }
     }
 }

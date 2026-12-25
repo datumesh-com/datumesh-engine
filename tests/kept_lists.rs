@@ -61,7 +61,8 @@ fn same_everywhere<W>(
 
 /// (told, memo0, strict): told with a memo, told with none, another writer with none (the three that must be right),
 /// and another writer with a memo (the memo's own staleness: compared only).
-const MODES: [(bool, bool, bool); 4] = [(true, false, true), (true, true, true), (false, true, true), (false, false, false)];
+const MODES: [(bool, bool, bool); 4] =
+    [(true, false, true), (true, true, true), (false, true, true), (false, false, false)];
 
 fn compare(sc: fn(&mut Run), caps: &[usize], modes: &[(bool, bool, bool)]) {
     for &(told, memo0, strict) in modes {
@@ -146,7 +147,11 @@ fn accepted_licences_changed_between_requests_refuse_as_without_keeping() {
                 |w, on, c| {
                     let e = local_engine(w, told, &[], |b| {
                         let b = b.kept_lists(if on { c } else { 0 });
-                        if memo0 { b.memo_capacity(0) } else { b }
+                        if memo0 {
+                            b.memo_capacity(0)
+                        } else {
+                            b
+                        }
                     });
                     let mut r = Run::new(w, &e, true);
                     sc_licences(&mut r);
@@ -195,7 +200,11 @@ fn a_list_record_is_written_once() {
     let wire = common::wire::Wire::start(&w.db().config);
     let e = counted(&w, &wire, false, keep(0));
     let c = count_run(&w, &wire, &e);
-    assert!(c.records_after >= 15, "kept_lists(0) writes (and the store ignores) at every request: {}", c.records_after);
+    assert!(
+        c.records_after >= 15,
+        "kept_lists(0) writes (and the store ignores) at every request: {}",
+        c.records_after
+    );
 }
 
 /// One request's member reads, for a new computed cell (a fresh `k`) over `region`'s list.

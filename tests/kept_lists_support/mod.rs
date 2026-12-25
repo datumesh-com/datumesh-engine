@@ -37,7 +37,9 @@ pub fn world() -> World {
         let region = c.args["region"].scalar().unwrap().clone();
         i.read_slice(TEMP, &pattern(&[("region", bound(region)), ("station", open())]))
     };
-    w.native_fn(TOTAL, &[TEMP], &[("region", STR)], move |c, i, _| Ok(sum(members(c, i)?.iter().map(|m| &m.input.value))));
+    w.native_fn(TOTAL, &[TEMP], &[("region", STR)], move |c, i, _| {
+        Ok(sum(members(c, i)?.iter().map(|m| &m.input.value)))
+    });
     w.native_fn(TOTALK, &[TEMP], &[("region", STR), ("k", number_arg())], move |c, i, _| {
         let k = c.args["k"].scalar().unwrap().clone();
         Ok(add(&sum(members(c, i)?.iter().map(|m| &m.input.value)), &k))

@@ -349,40 +349,99 @@ fn member_hash_statements(sql: &std::collections::BTreeMap<String, usize>) -> us
     common::wire::matching(sql, "NOT m.withdrawn LIMIT")
 }
 
-/// About 30 computed cells each reading the same stored list of about 200, one member overridden: the statements that list a stored
-/// slice's members must not grow with the number of parents. The numbers seen are printed; NOT MEASURED by the test writer on the
-/// present tree (no slot at the time): the implementer states them. It should FAIL before the change (one listing for each parent).
-#[test]
-fn s8_the_statements_that_list_a_stored_slice_do_not_grow_with_the_parents() {
-    let mut counts = Vec::new();
-    for parents in [5i64, 30] {
-        let w = world(200);
-        let wire = common::wire::Wire::start(&w.db().config);
+/// Statements that read a manifest whole: `SELECT bytes FROM manifests WHERE entry = $1` (the default policy's old order step).
+fn manifest_statements(sql: &std::collections::BTreeMap<String, usize>) -> usize {
+    common::wire::matching(sql, "FROM manifests")
+}
+
+/// What one run counts.
+struct Counted {
+    /// A FRESH engine on the same store (the figures stored by another engine first): member listings, manifest reads.
+    fresh: (usize, usize),
+    /// The engine that answered the figure before (printed, not asserted).
+    same: (usize, usize),
+    scenario: i64,
+    plain: i64,
+}
+
+/// `parents` computed cells over one stored list of 200, one member overridden, under `policy`: the statements of the what-if, on a fresh
+/// engine and on the one that answered before. Everything is printed.
+fn measure(policy: datumesh_engine::ManifestPolicy, parents: i64) -> Counted {
+    let w = world(200);
+    let wire = common::wire::Wire::start(&w.db().config);
+    let build = |w: &World, wire: &common::wire::Wire| {
         let store: Arc<dyn datumesh_store::Store + Send + Sync> = Arc::new(wire.store());
         let e = Arc::new(
             Engine::builder(store, MESH)
                 .signing_key(key_for(MESH))
                 .clock(Arc::new(w.clock.clone()))
                 .runtime(Arc::new(SharedNative(w.native.clone())))
+                .manifests(policy)
                 .build()
                 .unwrap(),
         );
         w.engines.lock().unwrap().push(Arc::downgrade(&e));
-        let top = aref(&w, TOPN, &[("m", parents)]);
-        let before = real(&e, &w, &top).unwrap();
-        wire.take();
-        let o = Overrides::new().value(nref(&w, 7), num("1"));
-        let s = e.whatif(&top, Some(&asof()), &o, None).unwrap();
-        let sql = wire.take();
-        let n = member_hash_statements(&sql);
-        eprintln!("whatif_order: {parents} parents over a stored list of 200: {n} statements list the members");
-        counts.push((parents, n, int(&s.value) as i64, before));
+        e
+    };
+    let first = build(&w, &wire);
+    let top = aref(&w, TOPN, &[("m", parents)]);
+    let plain: i64 = real(&first, &w, &top).unwrap().parse().unwrap();
+    let o = Overrides::new().value(nref(&w, 7), num("1"));
+    // The engine that answered before.
+    wire.take();
+    let same_s = first.whatif(&top, Some(&asof()), &o, None).unwrap();
+    let sql = wire.take();
+    let same = (member_hash_statements(&sql), manifest_statements(&sql));
+    // A fresh engine on the same store: no cache of the first read hides the statements.
+    let fresh_e = build(&w, &wire);
+    wire.take();
+    let s = fresh_e.whatif(&top, Some(&asof()), &o, None).unwrap();
+    let sql = wire.take();
+    let fresh = (member_hash_statements(&sql), manifest_statements(&sql));
+    assert_eq!(int(&same_s.value), int(&s.value));
+    eprintln!(
+        "whatif_order: {policy:?}, {parents} parents over a stored list of 200: fresh engine {} member listings, {} manifest reads; \
+         the engine that answered before {} and {}",
+        fresh.0, fresh.1, same.0, same.1
+    );
+    Counted { fresh, same, scenario: int(&s.value) as i64, plain }
+}
+
+/// (a) The mesh's policy, `ManifestPolicy::MemberSetOnly`: the statements that list a stored slice's members must not grow with the number of
+/// parents (about 30 parents against 5): before the change about one for each parent, none or one after. The engine that runs the what-if is a
+/// fresh one on the same store; the other variant is printed, not asserted. The figures are checked too.
+#[test]
+fn s8a_member_set_only_member_listings_do_not_grow_with_the_parents() {
+    let (few, many) = (
+        measure(datumesh_engine::ManifestPolicy::MemberSetOnly, 5),
+        measure(datumesh_engine::ManifestPolicy::MemberSetOnly, 30),
+    );
+    eprintln!("whatif_order (a): member listings, fresh: 5 parents {}, 30 parents {}", few.fresh.0, many.fresh.0);
+    for (parents, c) in [(5i64, &few), (30, &many)] {
+        assert_eq!(c.scenario, c.plain - 69 * parents, "{parents} parents");
     }
-    let (few, many) = (&counts[0], &counts[1]);
-    assert!(many.1 <= few.1, "5 parents: {} statements, 30 parents: {}: they grow with the parents", few.1, many.1);
-    // And the figures: 70 -> 1 at row 7 changes each parent's sum by -69.
-    for (parents, _, scen, plain) in &counts {
-        let plain: i64 = plain.parse().unwrap();
-        assert_eq!(*scen, plain - 69 * parents, "{parents} parents");
+    assert!(
+        many.fresh.0 <= few.fresh.0,
+        "5 parents: {} member listings, 30 parents: {}: they grow with the parents",
+        few.fresh.0,
+        many.fresh.0
+    );
+}
+
+/// (b) The default policy (`Store`): the statements that read a manifest, the same rule (30 parents cost no more than 5).
+#[test]
+fn s8b_the_default_policy_manifest_reads_do_not_grow_with_the_parents() {
+    let (few, many) =
+        (measure(datumesh_engine::ManifestPolicy::Store, 5), measure(datumesh_engine::ManifestPolicy::Store, 30));
+    eprintln!("whatif_order (b): manifest reads, fresh: 5 parents {}, 30 parents {}", few.fresh.1, many.fresh.1);
+    for (parents, c) in [(5i64, &few), (30, &many)] {
+        assert_eq!(c.scenario, c.plain - 69 * parents, "{parents} parents");
     }
+    assert!(
+        many.fresh.1 <= few.fresh.1,
+        "5 parents: {} manifest reads, 30 parents: {}: they grow with the parents",
+        few.fresh.1,
+        many.fresh.1
+    );
+    let _ = (few.same, many.same);
 }

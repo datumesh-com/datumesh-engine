@@ -4,6 +4,14 @@ All notable changes to `datumesh-engine`.
 
 ## Unreleased
 
+**Repaired: a figure kept because its value came out equal could be served for good after its new inputs changed.** With
+`if a then b else c`: `a` changes, `b` and `c` are equal, so the stored version is kept; its lineage check was moved with the
+functions the version was first computed from, and a later change of `c` was not seen, by the version or by any above it. The same
+for a figure two or more levels above one that caught another cell's fault (`otherwise`), once that fault ended. A check is now
+moved only when it names everything the new proof rested on, and a caught fault gives its lineage to what rests on it. Seen with
+functions of different signatures, a question between the two changes, and a process that did not see the first. Datumesh 0.7.1
+has it. **Checks already moved wrongly stay in the store**: they need a store that no longer trusts them.
+
 **A slice of a computed function at given cells** (provisional, the class layer; SPEC 15.13): `Inputs::read_slice_at(fn_name,
 pattern, cells)` reads the cells the runtime names in place of the function's extent. The entry is a slice's as any other; the
 manifest of such a read is always stored, since no extent gives its members again. A provided method: no implementer changes.

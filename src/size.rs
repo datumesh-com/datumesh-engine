@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 
 use datumesh_core::{Arg, Args, Cell, Scalar};
 
-use crate::eval::{Ans, FaultAns, Names, SliceRead, Use};
+use crate::eval::{Ans, FaultAns, Lin, Names, SliceRead, Use};
 
 /// What the allocator adds to a block, about.
 const BLOCK: usize = 16;
@@ -55,6 +55,16 @@ fn names(n: &Names) -> usize {
         + n.iter()
             .map(|((k, t), v)| text(k.len()) + t.as_ref().map_or(0, |t| text(t.len())) + text(v.len()))
             .sum::<usize>()
+}
+
+/// A lineage's functions and hosts.
+fn lineage(lin: Option<&Lin>) -> usize {
+    lin.map_or(0, |l| {
+        [&l.fns, &l.hosts]
+            .iter()
+            .map(|s| map(s.len(), std::mem::size_of::<String>()) + s.iter().map(|x| text(x.len())).sum::<usize>())
+            .sum()
+    })
 }
 
 /// The inputs an answer lists, the lists it read left out (counted as their own).
@@ -110,15 +120,7 @@ impl Obj {
                         + scalar(&a.value)
                         + cell(&a.cell)
                         + inputs(&a.inputs)
-                        + a.lin.as_ref().map_or(0, |l| {
-                            [&l.fns, &l.hosts]
-                                .iter()
-                                .map(|s| {
-                                    map(s.len(), std::mem::size_of::<String>())
-                                        + s.iter().map(|x| text(x.len())).sum::<usize>()
-                                })
-                                .sum()
-                        })
+                        + lineage(a.lin.as_ref())
                 }
                 Obj::Fault(f) => {
                     std::mem::size_of::<FaultAns>()
@@ -126,6 +128,7 @@ impl Obj {
                         + f.hi.as_ref().map_or(0, |h| text(h.len()))
                         + inputs(&f.inputs)
                         + f.faulted.iter().map(|c| text(c.len()) + std::mem::size_of::<String>()).sum::<usize>()
+                        + lineage(f.lin.as_ref())
                 }
                 Obj::List(l) => l.own_bytes(),
                 Obj::Names(n) => std::mem::size_of::<Names>() + names(n),

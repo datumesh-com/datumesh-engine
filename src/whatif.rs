@@ -630,6 +630,19 @@ fn decimal15(x: f64) -> Option<String> {
     (out.len() <= 128).then_some(out)
 }
 
+/// The value of `target` in the scope and as of the asof of `req`: the override's when it is overridden, else what the
+/// scenario evaluation gives.
+fn scoped_value(req: &mut Req<'_>, target: &Cell, desc: &Arc<FunctionDescriptor>) -> Result<Scalar, EngineError> {
+    if let Some((_, v)) = req.overridden(&target.id()) {
+        return Ok(v);
+    }
+    match req.scope_run(target.clone(), desc.clone())? {
+        Done::Value(a) => Ok(a.value.clone()),
+        Done::Fault(f) => Err(EngineError::NotCovered { fault: Some(f.fault) }),
+        Done::NotCovered | Done::Unsigned(..) | Done::Withdrawn(_) => Err(EngineError::NotCovered { fault: None }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::decimal15;
@@ -642,18 +655,5 @@ mod tests {
         assert_eq!(decimal15(1e-5).as_deref(), Some("0.00001"));
         assert_eq!(decimal15(120.0).as_deref(), Some("120"));
         assert_eq!(decimal15(2f64.sqrt()).as_deref(), Some("1.4142135623731"));
-    }
-}
-
-/// The value of `target` in the scope and as of the asof of `req`: the override's when it is overridden, else what the
-/// scenario evaluation gives.
-fn scoped_value(req: &mut Req<'_>, target: &Cell, desc: &Arc<FunctionDescriptor>) -> Result<Scalar, EngineError> {
-    if let Some((_, v)) = req.overridden(&target.id()) {
-        return Ok(v);
-    }
-    match req.scope_run(target.clone(), desc.clone())? {
-        Done::Value(a) => Ok(a.value.clone()),
-        Done::Fault(f) => Err(EngineError::NotCovered { fault: Some(f.fault) }),
-        Done::NotCovered | Done::Unsigned(..) | Done::Withdrawn(_) => Err(EngineError::NotCovered { fault: None }),
     }
 }

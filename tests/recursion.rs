@@ -180,6 +180,10 @@ fn an_unbounded_recursion_is_stopped_by_its_fuel_and_work_limits() {
     assert_eq!(w.db().count("receipts"), 0, "nothing stored");
 }
 
+// Two tests of one chain, because the engine keeps answers under a limit in bytes (`kept_bytes`, 256 MB by default) as well as
+// under the depth limit: this one lifts the byte limit (`kept_bytes(usize::MAX)`), so it measures the depth and the stack alone
+// and the memo holds every link (`memo_stats().entries`); its twin below keeps the default byte limit, where the memo may let
+// go of answers while the request runs, and checks the answers and what is stored, not what the memo holds.
 #[test]
 fn a_100000_deep_chain_runs_on_a_2_mib_stack_under_a_raised_limit() {
     // On PostgreSQL: 100,001 receipts signed, verified by the store and stored, in one request.
@@ -187,7 +191,7 @@ fn a_100000_deep_chain_runs_on_a_2_mib_stack_under_a_raised_limit() {
         let started = std::time::Instant::now();
         let mut w = World::new();
         chain_world(&mut w);
-        let e = w.engine_with(|b| b.depth_limit(100_001));
+        let e = w.engine_with(|b| b.depth_limit(100_001).kept_bytes(usize::MAX));
         let r = w.cellref(CHAIN, &[("n", num("100000"))]);
         let a = e.get(&r, None).unwrap();
         // Memoised: again at once, and every link is a cell.
@@ -196,6 +200,28 @@ fn a_100000_deep_chain_runs_on_a_2_mib_stack_under_a_raised_limit() {
         assert_eq!(e.memo_stats().entries, 100_001);
         assert_eq!(w.db().count("computed_versions"), 100_001);
         eprintln!("100,000-deep chain on PostgreSQL: {:.1} s", started.elapsed().as_secs_f64());
+        drop(e);
+        drop(w);
+        receipt_of(&a).value().clone()
+    });
+    assert_eq!(value, num("100000"));
+}
+
+// The twin of the test above, with the default byte limit: the same chain and stack. The figure is right, all 100,001 links are
+// stored, asked again it is the same, and a cell in the middle and one at the far end answer. No count of memory: what the
+// memo keeps is the byte limit's business (tests/kept_memory.rs), not this test's.
+#[test]
+fn a_100000_deep_chain_runs_on_a_2_mib_stack_under_the_default_byte_limit() {
+    let value = on_thread(1800, || {
+        let mut w = World::new();
+        chain_world(&mut w);
+        let e = w.engine_with(|b| b.depth_limit(100_001));
+        let r = w.cellref(CHAIN, &[("n", num("100000"))]);
+        let a = e.get(&r, None).unwrap();
+        assert_eq!(w.db().count("computed_versions"), 100_001, "every link is stored");
+        assert_eq!(e.get(&r, None).unwrap(), a, "asked again, the same");
+        assert!(matches!(e.get(&w.cellref(CHAIN, &[("n", num("54321"))]), None).unwrap(), Answer::Receipt(_)));
+        assert!(matches!(e.get(&w.cellref(CHAIN, &[("n", num("0"))]), None).unwrap(), Answer::Receipt(_)));
         drop(e);
         drop(w);
         receipt_of(&a).value().clone()

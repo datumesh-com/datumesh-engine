@@ -238,3 +238,7 @@ required-features = ["native-test"]
 [[test]]
 name = "withdrawn_declaration_deep"
 required-features = ["native-test"]
+
+[[test]]
+name = "restricted_lineage"
+required-features = ["native-test"]

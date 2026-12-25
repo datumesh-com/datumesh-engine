@@ -445,7 +445,7 @@ fn g5_a_read_as_of_a_past_instant_and_what_if_over_a_given_list() {
     let past = e.get(&cref(&w, KEYS, &[("k", 1)]), Some(&tx(8))).unwrap();
     assert_eq!(int(receipt_of(&past).value()) as i64, before.total_at(&before.present()) + 1, "as of the past");
     let now = value(&e, &w, KEYS, &[("k", 2)]);
-    assert_eq!(now as i64, m.total_at(&m.present()) + 2, "and the present");
+    assert_eq!(now, m.total_at(&m.present()) + 2, "and the present");
     // What-if: a member changed, and a row added to the stored list.
     let o = Overrides::new().value(cref(&w, NET, &[]).clone().with_row("R03"), num("1000"));
     let s = e.whatif(&cref(&w, KEYS, &[("k", 3)]), Some(&asof()), &o, None).unwrap();
@@ -458,7 +458,7 @@ fn g5_a_read_as_of_a_past_instant_and_what_if_over_a_given_list() {
     let s = e.whatif(&cref(&w, KEYS, &[("k", 4)]), Some(&asof()), &add_row, None).unwrap();
     assert_eq!(int(&s.value) as i64, m.total_at(&m.present()) + 2 * 55 + 4, "a row added to the stored list");
     // The real answers are unchanged by them.
-    assert_eq!(value(&e, &w, KEYS, &[("k", 5)]) as i64, m.total_at(&m.present()) + 5);
+    assert_eq!(value(&e, &w, KEYS, &[("k", 5)]), m.total_at(&m.present()) + 5);
 }
 
 fn net_ref(w: &World, n: usize) -> CellRef {
@@ -521,7 +521,7 @@ fn g7_a_filter_that_chooses_other_cells_while_the_chosen_values_do_not_change_an
     // And back out: flag of R06 -> 1 leaves it.
     m.put_flag(&w, 6, 1);
     catch_up(&e, &w);
-    assert_eq!(value(&e, &w, FILTBY, &[("k", 1)]) as i64, m.total_at(&[5, 7, 8]) + 1);
+    assert_eq!(value(&e, &w, FILTBY, &[("k", 1)]), m.total_at(&[5, 7, 8]) + 1);
     // The other filter, over net itself: a threshold that chooses other cells over the unchanged stored list.
     for thr in [15, 35, 55, 75, 95] {
         let want: Vec<usize> = m.present().into_iter().filter(|n| m.net[n - 1].unwrap() > thr).collect();

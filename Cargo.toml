@@ -262,3 +262,7 @@ required-features = ["native-test"]
 [[test]]
 name = "kept_new_way"
 required-features = ["native-test"]
+
+[[test]]
+name = "random_formulas"
+required-features = ["native-test"]

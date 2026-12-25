@@ -140,6 +140,7 @@ fn held() -> World {
     let w = accounts_world(N);
     let e = w.engine();
     ask_all(&w, &e, N);
+    e.get(&w.cellref(ALL, &[]), None).unwrap();
     w
 }
 
@@ -217,12 +218,16 @@ fn p1c_a_late_move_does_not_make_a_spoiled_row_trusted_again() {
     let prover = {
         let w = w.clone();
         std::thread::spawn(move || {
-            let e = w.engine();
-            ask_all(&w, &e, N);
+            // ONE question: every row is read before the batch is written.
+            w.engine().get(&w.cellref(ALL, &[]), None).unwrap();
         })
     };
     std::thread::sleep(std::time::Duration::from_millis(200));
-    w.db().client().batch_execute("UPDATE computed_checks SET mark = '1 0 1970-01-01T00:00:00.000000Z'").unwrap();
+    // A session with the replica role: its UPDATE does not run the trigger, so it does not wait for the sleeping statement.
+    w.db()
+        .client()
+        .batch_execute("SET session_replication_role = replica; UPDATE computed_checks SET mark = '1 0 1970-01-01T00:00:00.000000Z'")
+        .unwrap();
     prover.join().unwrap();
     untrip(&w);
     for a in (0..N).filter(|a| *a != 7) {
@@ -235,16 +240,31 @@ fn p1c_a_late_move_does_not_make_a_spoiled_row_trusted_again() {
     assert_eq!(got, reference(N, &[(7, "100", t(11, 0))]), "and the figures are right");
 }
 
-/// 1d. A version that is in the store but answers only later (signed ahead): no check is moved.
+/// 1d. A version that is in the store but answers only later (signed ahead): no check is moved for the figure that rests on it. The other
+/// figures rest on the same FUNCTION, so they are proved again and their checks may move (their own cells have nothing ahead): for them only
+/// that the figure is right. And with the clock moved past the as-of it was signed for, f(5) and ALL asked by a fresh engine equal an empty
+/// store's.
 #[test]
 fn p1d_a_version_signed_ahead_moves_no_check() {
+    const AHEAD: &str = "2027-03-01T00:00:00.000000Z";
     let w = held();
-    let before: Vec<(i64, i64)> = (0..N).map(|a| check_of(&w, &w.cell(F, &[("a", num(&a.to_string()))]))).collect();
-    w.publish(&row_cell(&w, 5), "100", "2027-03-01T00:00:00.000000Z");
+    let c5 = w.cell(F, &[("a", num("5"))]);
+    let before = check_of(&w, &c5);
+    w.publish_late(&row_cell(&w, 5), "100", &t(12, 0), AHEAD);
     let got = ask_all(&w, &w.engine(), N);
-    let after: Vec<(i64, i64)> = (0..N).map(|a| check_of(&w, &w.cell(F, &[("a", num(&a.to_string()))]))).collect();
-    assert_eq!(before, after, "no check moved for a version that answers only later");
+    assert_eq!(check_of(&w, &c5), before, "f(5) rests on the cell signed ahead: its check did not move");
     assert_eq!(got, reference(N, &[]), "and the figures are as before");
+    // The clock past the as-of: the version answers now.
+    w.clock.set("2027-06-01T00:00:00.000000Z");
+    let e = w.engine();
+    let (f5, all) =
+        (bytes_of(&e.get(&acct(&w, 5), None).unwrap()), bytes_of(&e.get(&w.cellref(ALL, &[]), None).unwrap()));
+    let r = accounts_world(N);
+    r.publish_late(&row_cell(&r, 5), "100", &t(12, 0), AHEAD);
+    r.clock.set("2027-06-01T00:00:00.000000Z");
+    let re = r.engine();
+    assert_eq!(f5, bytes_of(&re.get(&acct(&r, 5), None).unwrap()), "f(5) after the as-of equals an empty store's");
+    assert_eq!(all, bytes_of(&re.get(&r.cellref(ALL, &[]), None).unwrap()), "and so does ALL");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------- 2
@@ -254,13 +274,13 @@ fn p1d_a_version_signed_ahead_moves_no_check() {
 #[test]
 fn p2_nothing_else_changes() {
     let w = held();
-    let lineages = |w: &World| -> Vec<String> {
+    let lineages = |w: &World| -> std::collections::BTreeMap<String, String> {
         w.db()
             .client()
-            .query("SELECT cell_id, fns::text, names::text, name_fns::text, hosts::text, input_licences::text FROM computed_checks ORDER BY cell_id", &[])
+            .query("SELECT cell_id || '|' || tx, fns::text || '|' || names::text || '|' || name_fns::text || '|' || hosts::text || '|' || input_licences::text FROM computed_checks", &[])
             .unwrap()
             .iter()
-            .map(|r| (0..6).map(|i| r.get::<_, String>(i)).collect::<Vec<_>>().join("|"))
+            .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
             .collect()
     };
     let before = lineages(&w);
@@ -279,7 +299,11 @@ fn p2_nothing_else_changes() {
         receipt_of(&datumesh_engine::Answer::Receipt(got[3].clone())).value(),
         receipt_of(&datumesh_engine::Answer::Receipt(want[3].clone())).value()
     );
-    assert_eq!(lineages(&w), before, "the checks keep their lineage");
+    // f(2) has a new version and a check of its own: one row more. The rows that were there keep their lineage, by cell and tx.
+    let after = lineages(&w);
+    for (key, lineage) in &before {
+        assert_eq!(after.get(key), Some(lineage), "the check of {key} keeps its lineage");
+    }
     // What-if writes nothing; a read of the past moves nothing.
     let rows_before = (w.db().count("receipts"), w.db().count("computed_versions"), w.db().count("computed_checks"));
     let checks_before: Vec<(i64, i64)> =
@@ -506,35 +530,41 @@ fn p5_the_members_of_a_proved_list_are_opened_once_not_once_for_each_account() {
 // ---------------------------------------------------------------------------------------------------------------------------- 3 (an error)
 
 /// 3b. A question that ends in an error (the work limit used up) still writes the checks it had proved, as today: asked again and again with a
-/// small work limit it gets to the end.
+/// small work limit it gets to the end. ALL has 300 inputs and checking each costs one unit of work even when all are proved, so the change
+/// is a row no f reads (index 300, as p5 does with row 61): ALL has to check all its inputs (about 900 units the first time, three for each f,
+/// about 300 with all proved), and `work_limit(400)` stops the first try at least once and lets one end within a few tries.
 #[test]
 fn p3b_a_question_that_ends_in_an_error_still_writes_the_checks_it_proved() {
     const BIG: usize = 300;
     let w = accounts_world(BIG);
     w.engine().get(&w.cellref(ALL, &[]), None).unwrap();
-    w.publish(&row_cell(&w, 0), "77", &t(11, 0));
-    let mut errors = 0;
+    w.publish(&row_cell(&w, BIG), "77", &t(11, 0));
+    let mut stops = 0;
     let mut answered = None;
-    for tries in 1..=80 {
-        let e = w.engine_with(|b| b.work_limit(100));
+    for tries in 1..=10 {
+        let e = w.engine_with(|b| b.work_limit(400));
         match e.get(&w.cellref(ALL, &[]), None) {
             Ok(a) => {
                 answered = Some((tries, bytes_of(&a)));
                 break;
             }
             Err(datumesh_engine::EngineError::WorkExceeded { .. })
-            | Err(datumesh_engine::EngineError::BudgetExceeded { .. }) => errors += 1,
+            | Err(datumesh_engine::EngineError::BudgetExceeded { .. }) => stops += 1,
             Err(other) => panic!("try {tries}: {other:?}"),
         }
     }
     eprintln!(
-        "checks_moved: 3b: {errors} questions ended in an error before the answer: {:?}",
+        "checks_moved: 3b: {stops} questions ended in an error before the answer: {:?}",
         answered.as_ref().map(|a| a.0)
     );
-    let (tries, got) = answered.expect("asked again and again it gets to the end: the checks it proved were written");
-    assert!(errors >= 1 && tries >= 2, "the work limit was small enough to stop the first question");
+    let (tries, got) =
+        answered.expect("asked again and again it gets to the end within ten tries: the checks it proved were written");
+    assert!(
+        stops >= 1 && tries <= 10,
+        "the work limit stopped the first question at least once: {stops} stops, {tries} tries"
+    );
     let reference = accounts_world(BIG);
-    reference.publish(&row_cell(&reference, 0), "77", &t(11, 0));
+    reference.publish(&row_cell(&reference, BIG), "77", &t(11, 0));
     assert_eq!(
         got,
         bytes_of(&reference.engine().get(&reference.cellref(ALL, &[]), None).unwrap()),
@@ -552,8 +582,8 @@ fn p1e_a_row_another_process_moved_in_between_is_left_as_it_wrote_it() {
     let prover = {
         let w = w.clone();
         std::thread::spawn(move || {
-            let e = w.engine();
-            ask_all(&w, &e, N);
+            // ONE question: every row is read before the batch is written.
+            w.engine().get(&w.cellref(ALL, &[]), None).unwrap();
         })
     };
     std::thread::sleep(std::time::Duration::from_millis(200));
@@ -561,7 +591,7 @@ fn p1e_a_row_another_process_moved_in_between_is_left_as_it_wrote_it() {
     w.db()
         .client()
         .batch_execute(&format!(
-            "UPDATE computed_checks SET checked_seq = 1000000, checked_recorded = '{rec}', mark = '3 1000000 {rec}'"
+            "SET session_replication_role = replica; UPDATE computed_checks SET checked_seq = 1000000, checked_recorded = '{rec}', mark = '3 1000000 {rec}'"
         ))
         .unwrap();
     prover.join().unwrap();

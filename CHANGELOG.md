@@ -37,6 +37,12 @@ Speed: many computed cells over one stored list. No answer, receipt or error cha
   another host had bound at 09:55, stored here after a figure was worked out at 10:00, looked already seen, and the old
   definition's figure stayed. The names are now judged by the function each resolves to, in the same statement
   (requires datumesh-store 0.8.3).
+- **Fixed: a held figure was judged by its own publisher's declaration alone** (SPEC 8.5; provisional). When the declaration of a
+  figure below it vanished from its publisher's key document, or was rewritten to begin later, that figure was refused and the
+  figures over it were still answered from the store, by a new engine too. The publishers of every figure under a licence that is
+  not open now count in the lineage: a key document of theirs recorded since has the figures over it walked once. An entry properly
+  closed (9.2) changes nothing for what was issued while it was open. Open licences cost nothing more. Requires datumesh-store
+  0.8.3, which no longer trusts the lineage checks made before.
 - **Fixed: a version signed ahead was missed two steps up.** A stored computed version is trusted by its lineage check
   while nothing was stored since. A version stored before it whose receipt answers only later (an as-of after its
   recording) moves nothing when its time comes, and a figure two or more computed steps above it kept the old value. No

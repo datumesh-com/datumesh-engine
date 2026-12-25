@@ -93,7 +93,9 @@ pub(crate) struct Ans {
 }
 
 /// The lineage of an answer (CONTRACT-freshness-walk section 2): the stored functions it read and the
-/// publishing hosts of the stored cells read, transitively. It is bounded by the code, not by the data:
+/// publishing hosts of the stored cells read, transitively, with the publishers of the computed cells whose
+/// licence is not open, its own included: their declarations allowed it (SPEC 8.5), so a key document of theirs
+/// recorded since has it judged again. It is bounded by the code, not by the data:
 /// a computed function is left out (its change reaches the answer through its inputs), a stored one is
 /// one entry however many of its cells were read. Names and licences are kept elsewhere ([`Ans::names`],
 /// the direct inputs' licences of the version).
@@ -116,6 +118,14 @@ fn join_lin(lin: &mut Option<Lin>, add: Option<&Lin>) {
             acc.hosts.extend(b.hosts.iter().cloned());
         }
         _ => *lin = None,
+    }
+}
+
+/// Counts the publisher of `cell` in the lineage of its answer, when the answer's `licence` is not an open one: see
+/// [`Lin`]. By the cell and not by a name, so that a pinned function's counts too.
+fn count_publisher(lin: &mut Option<Lin>, cell: &Cell, licence: &str) {
+    if let Some(lin) = lin.as_mut().filter(|_| !is_open(licence)) {
+        lin.hosts.insert(host_of(&cell.ns));
     }
 }
 
@@ -760,7 +770,7 @@ impl<'e> Req<'e> {
             return Ok(None);
         }
         // A publisher's declaration may have gone, or come, since the licence was judged: judged again.
-        if a.judged.is_some() && self.judged(&a.licence, &a.names, &a.cell)? != a.judged {
+        if a.judged.is_some() && self.judged(&a.licence, &a.names, a.lin.as_ref(), &a.cell)? != a.judged {
             self.eng.memo.drop_cell(id);
             return Ok(None);
         }
@@ -768,14 +778,22 @@ impl<'e> Req<'e> {
     }
 
     /// What a computed answer's licence was judged by, when it is not an open one: the latest validation of the key
-    /// documents of the publishers of `cell` and of the functions it rests on (`names`), whose declarations a restricted
-    /// licence needs (SPEC 8.5). One store read for each host in a request; none for an open licence.
-    fn judged(&mut self, licence: &str, names: &Names, cell: &Cell) -> Result<Option<String>, EvalError> {
+    /// documents of the publishers of `cell`, of the functions it rests on (`names`) and of its lineage `lin` (a pinned
+    /// function has no name there), whose declarations a restricted licence needs (SPEC 8.5). One store read for each host
+    /// in a request; none for an open licence.
+    fn judged(
+        &mut self,
+        licence: &str,
+        names: &Names,
+        lin: Option<&Lin>,
+        cell: &Cell,
+    ) -> Result<Option<String>, EvalError> {
         if is_open(licence) {
             return Ok(None);
         }
         let mut latest = String::new();
-        for ns in names.keys().map(|(n, _)| n.as_str()).chain([cell.ns.as_str()]) {
+        let hosts = lin.into_iter().flat_map(|l| l.hosts.iter().map(String::as_str));
+        for ns in names.keys().map(|(n, _)| n.as_str()).chain(hosts).chain([cell.ns.as_str()]) {
             let (_, at) = self.publisher(ns)?;
             if at > latest {
                 latest = at;
@@ -1152,8 +1170,10 @@ impl<'e> Req<'e> {
             f.state = State::FromStore;
             return Ok(Step::Again);
         }
-        let facts = self.facts(&read, names);
-        let judged = self.judged(&ans.licence, &facts.names, &f.cell).map_err(|e| engine_error(e, &f.id))?;
+        let mut facts = self.facts(&read, names);
+        count_publisher(&mut facts.lin, &f.cell, &ans.licence);
+        let judged =
+            self.judged(&ans.licence, &facts.names, facts.lin.as_ref(), &f.cell).map_err(|e| engine_error(e, &f.id))?;
         Ok(Step::Done(Done::Value(self.kept(
             f,
             facts,
@@ -1558,8 +1578,9 @@ impl<'e> Req<'e> {
             f.state = State::Eval { cand: Some(cand) };
             return Ok(Step::Again);
         }
-        let facts = self.facts(&read, names);
+        let mut facts = self.facts(&read, names);
         let r = &cand.receipt;
+        count_publisher(&mut facts.lin, &f.cell, r.licence());
         let until = self.holds_until(f, &facts.hi, facts.lin.as_ref(), &facts.names)?;
         if !until {
             self.record_checked(f, r)?;
@@ -1569,7 +1590,8 @@ impl<'e> Req<'e> {
             let dependent = self.asof_dependent(f);
             self.queue_backfill(f, r, facts.lin.as_ref(), &facts.names, &licences, dependent);
         }
-        let judged = self.judged(r.licence(), &facts.names, &f.cell).map_err(|e| engine_error(e, &f.id))?;
+        let judged =
+            self.judged(r.licence(), &facts.names, facts.lin.as_ref(), &f.cell).map_err(|e| engine_error(e, &f.id))?;
         Ok(Step::Done(Done::Value(self.kept(
             f,
             facts,
@@ -2607,6 +2629,7 @@ impl<'e> Req<'e> {
             }
         }
         if let Some(p) = existing {
+            count_publisher(&mut facts.lin, &f.cell, p.receipt.licence());
             // The stored version stands for this answer: its check is moved as a recheck's is.
             if cand.as_ref().is_some_and(|c| c.receipt.hash() == p.receipt.hash())
                 && !self.holds_until(f, &facts.hi, facts.lin.as_ref(), &facts.names)?
@@ -2615,7 +2638,9 @@ impl<'e> Req<'e> {
                 self.queue_backfill(f, &p.receipt, facts.lin.as_ref(), &facts.names, &licences, how.dependent);
             }
             let r = &p.receipt;
-            let judged = self.judged(r.licence(), &facts.names, &f.cell).map_err(|e| engine_error(e, &f.id))?;
+            let judged = self
+                .judged(r.licence(), &facts.names, facts.lin.as_ref(), &f.cell)
+                .map_err(|e| engine_error(e, &f.id))?;
             return Ok(Arc::new(Ans {
                 id: f.id.clone(),
                 hash: r.hash().to_string(),
@@ -2641,7 +2666,9 @@ impl<'e> Req<'e> {
         let Some(licence) = rule.licence else {
             return Err(EngineError::Unlicensed { cell_id: f.id.clone(), reason: rule.reason });
         };
-        let judged = self.judged(&licence, &facts.names, &f.cell).map_err(|e| engine_error(e, &f.id))?;
+        count_publisher(&mut facts.lin, &f.cell, &licence);
+        let judged =
+            self.judged(&licence, &facts.names, facts.lin.as_ref(), &f.cell).map_err(|e| engine_error(e, &f.id))?;
         if self.scope.is_some() {
             // A scenario writes nothing: its answer is unsigned, and nothing is kept.
             return Ok(Arc::new(Ans {

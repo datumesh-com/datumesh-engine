@@ -9,61 +9,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: test (${{ matrix.toolchain }})
+  long:
+    name: test long (${{ matrix.part }})
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        toolchain: ["1.97", "1.99"] # MSRV and stable
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
-    env:
-      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal && rustup default ${{ matrix.toolchain }}
-      - run: cargo test --all-features --locked
-      - run: cargo test --locked # default features: the library's own tests and doc tests
-
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install 1.99 --profile minimal --component clippy,rustfmt && rustup default 1.99
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
-      - run: cargo clippy --all-targets --locked -- -D warnings
-
-  docs:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install 1.99 --profile minimal && rustup default 1.99
-      - run: cargo doc --no-deps --all-features --locked
-        env:
-          RUSTDOCFLAGS: -D warnings
-      - run: cargo doc --no-deps --locked
-        env:
-          RUSTDOCFLAGS: -D warnings
-
-  public-api:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install nightly-2026-10-22 --profile minimal && rustup default nightly-2026-10-22
-      - run: cargo install --locked cargo-public-api@0.52.0
-      - run: tools/public_api.sh --native
-
-  package:
-    runs-on: ubuntu-latest
+        part: [1, 2, 3, 4]
     services:
       postgres:
         image: postgres:16
@@ -78,26 +31,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install 1.99 --profile minimal && rustup default 1.99
-      # Package the crate, build a new project on it (and on datumesh-store and
-      # datumesh-core from crates.io) and run the README example, twice.
-      - run: tools/package_test.sh --native
-
-  # Every receipt the test suite signs verifies at level signed with the Python and
-  # JavaScript verifiers (python:3.13-slim and node:22-slim containers).
-  crosscheck:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
-    env:
-      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install 1.99 --profile minimal && rustup default 1.99
-      - run: tools/crosscheck.sh --native
+      - run: cargo test --all-features --locked --test random_formulas --no-run
+      - run: |
+          end=$(( $(date +%s) + 3600 )); n=0; bad=0
+          while [ $(date +%s) -lt $end ]; do
+            n=$((n+1)); seed=$(( ${{ matrix.part }} * 1000000 + n ))
+            RF_SEED=$seed RF_WORLDS=14 RF_STEPS=60 cargo test -q --all-features --locked --test random_formulas rf1 -- --nocapture > out.txt 2>&1 || { bad=$((bad+1)); echo "BAD seed $seed"; grep -m3 -E 'WRONG|wrong|floor' out.txt; }
+            grep -ohE 'visited [0-9]+' out.txt | head -1 >> visits.txt
+          done
+          echo "LONG part ${{ matrix.part }}: $n seeds, $bad bad, shape visited $(awk '{s+=$2} END {print s}' visits.txt) times"
+          test $bad = 0

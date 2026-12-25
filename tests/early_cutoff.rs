@@ -197,7 +197,9 @@ fn after_a_cutoff_the_unchanged_readers_are_rechecked_from_memory() {
     assert_eq!(common::wire::matching(&sql, "INSERT"), 0, "{sql:#?}");
     // And the names: the top's, then each one read (p19 .. p1, the child, s), once each (each
     // binding comes with its start: no other name query).
-    assert_eq!(common::wire::matching(&sql, "FROM name_bindings"), 22, "{sql:#?}");
+    // Changed from 22 to 23 on 25 Dec 2026 (planner's note 25-19): the one query that checks a stored figure now also names the
+    // table of definitions (`FROM name_bindings`); no query more is made.
+    assert_eq!(common::wire::matching(&sql, "FROM name_bindings"), 23, "{sql:#?}");
     // The request's barrier (guard patch, review decision 2; one statement since the second review,
     // B2: a shared transaction lock under lock_timeout, released when the statement ends): exactly
     // one statement, nothing to unlock.

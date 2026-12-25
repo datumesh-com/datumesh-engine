@@ -431,9 +431,23 @@ fn b_a_balance_chain_of_250_days_is_answered_in_three_questions() {
     assert!(e.get(&top, None).is_ok());
     assert_eq!((w.calls(BALANCE), w.calls(MOVEMENT)), (0, 0), "nothing evaluated");
     // Day 251: its own movement and one link, on this engine and on a fresh one with a small limit.
+    // The engine runs a native function again after a read of a figure that must be worked out first (it suspends): balance(251) is
+    // called once until it asks for movement(251) and once with it, so BALANCE is called at most twice and MOVEMENT once. That no other
+    // day's figure was evaluated is counted by the rows: exactly two figures (balance and movement of day 251) were stored.
+    let rows_before = counts(&w);
     w.reset_calls();
     assert!(e.get(&day(&w, BALANCE, DAYS + 1), None).is_ok());
-    assert_eq!((w.calls(BALANCE), w.calls(MOVEMENT)), (1, 1), "day 251: its own movement and one link");
+    assert_eq!(w.calls(MOVEMENT), 1, "day 251: its own movement once");
+    assert!(
+        (1..=2).contains(&w.calls(BALANCE)),
+        "day 251: one link, run again after the movement it waited for: {}",
+        w.calls(BALANCE)
+    );
+    assert_eq!(
+        grew(counts(&w), rows_before),
+        [2, 2],
+        "no other day's figure was worked out: the balance and the movement of day 251 only"
+    );
     let small = w.engine_with(|b| b.fuel(400));
     assert!(small.get(&day(&w, BALANCE, DAYS + 1), None).is_ok(), "and a limit just above its cost is enough");
 }

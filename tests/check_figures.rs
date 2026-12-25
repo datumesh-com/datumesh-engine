@@ -39,6 +39,7 @@ const SUMF: &str = "calc.example.net/sumf";
 const FAULTY: &str = "calc.example.net/faulty";
 const SAFE: &str = "calc.example.net/safe";
 const ABOVE: &str = "calc.example.net/above";
+const ABOVE2: &str = "calc.example.net/above2";
 const OWN: &str = "calc.example.net/own";
 const HEAVY: &str = "calc.example.net/heavy";
 const ONE: &str = r#"{"type":"number","unit":"1","valid":false}"#;
@@ -90,6 +91,7 @@ fn world() -> World {
         other => other,
     });
     w.native_fn(ABOVE, &[SAFE], &[], |_, i, _| i.read(SAFE, &args(&[])));
+    w.native_fn(ABOVE2, &[ABOVE], &[], |_, i, _| i.read(ABOVE, &args(&[])));
     // a function that reads its own as-of, and a heavy one
     let h = w.native_fn(OWN, &[SB], &[], |_, i, _| {
         let v = i.read(SB, &args(&[("kb", num("1"))]))?;
@@ -195,10 +197,8 @@ fn c1_a_good_home_has_no_difference() {
 
 // ---------------------------------------------------------------------------------------------------------------------------- 2
 
-/// 2. Spoiled by hand: a receipt with a wrong value for f(5) put in with a good check. `get` is wrong; the call names it, and g(5), made from
-///    it, with `lowest` the spoiled one.
-#[test]
-fn c2_a_home_spoiled_by_hand_is_named_with_the_lowest() {
+/// A home with f(5) spoiled by hand (a receipt with 999 put in with a good check) and g(5) made from it. Returns the world and the two cells.
+fn spoiled_home() -> (World, Cell, Cell) {
     let w = world();
     let mut hashes = Vec::new();
     for a in 1..=N {
@@ -248,6 +248,14 @@ fn c2_a_home_spoiled_by_hand_is_named_with_the_lowest() {
     // g(5), made from the spoiled figure by an honest engine, holds 1000.
     let g5 = fig(&w, G, Some(5));
     assert_eq!(value_of(&w, &g5), "1000", "setup: the figure above it is made from the spoiled one");
+    (w, c5, g5)
+}
+
+/// 2. Spoiled by hand: a receipt with a wrong value for f(5) put in with a good check. `get` is wrong; the call names it, and g(5), made from
+///    it, with `lowest` the spoiled one.
+#[test]
+fn c2_a_home_spoiled_by_hand_is_named_with_the_lowest() {
+    let (w, c5, g5) = spoiled_home();
     let figs = w.engine().check_figures(&[c5.clone(), g5.clone(), fig(&w, F, Some(1))], None).unwrap();
     let (f5, g5f, f1) = (&figs[0], &figs[1], &figs[2]);
     assert!(f5.differs(), "the spoiled figure is named: {f5:?}");
@@ -433,4 +441,141 @@ fn c8_a_memo_filled_with_old_values_changes_nothing() {
     assert_eq!((text(&top.today), text(&top.anew)), ("99".to_string(), "99".to_string()));
     let f3 = figs.iter().find(|f| f.cell == fig(&w, F, Some(3))).unwrap();
     assert_eq!((text(&f3.today), text(&f3.anew)), ("140".to_string(), "140".to_string()));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------- the anew half alone
+
+/// `Engine::check_figures_anew_only(&Cell, asof: &str) -> Result<Outcome, EngineError>` (native-test): the second way asked alone. With every
+/// figure held at every depth (an `if`, a list of worked-out cells, a chain), no statement of the call names `computed_versions`,
+/// `computed_checks`, `member_sets`, `manifest`, `edges` or `slice_edges`: the promise the whole command rests on.
+#[test]
+fn c9_the_anew_half_alone_never_touches_what_is_held() {
+    let w = world();
+    let cells = good_home(&w);
+    hold(&w, &cells);
+    let wire = common::wire::Wire::start(&w.db().config);
+    let store: std::sync::Arc<dyn datumesh_store::Store + Send + Sync> = std::sync::Arc::new(wire.store());
+    let e = std::sync::Arc::new(
+        Engine::builder(store, MESH)
+            .signing_key(key_for(MESH))
+            .clock(std::sync::Arc::new(w.clock.clone()))
+            .runtime(std::sync::Arc::new(SharedNative(w.native.clone())))
+            .build()
+            .unwrap(),
+    );
+    let asof = w.clock.now();
+    wire.take();
+    for c in &cells {
+        let o = e.check_figures_anew_only(c, &asof).unwrap_or_else(|err| panic!("{}: {err:?}", c.id()));
+        assert!(matches!(o, Outcome::Value(_)), "{} anew: {o:?}", c.id());
+    }
+    let sql = wire.take();
+    for table in ["computed_versions", "computed_checks", "member_sets", "manifest", "edges", "slice_edges"] {
+        assert_eq!(
+            common::wire::matching(&sql, table),
+            0,
+            "a statement names {table}: {:#?}",
+            sql.keys().filter(|s| s.contains(table)).collect::<Vec<_>>()
+        );
+    }
+    assert!(!sql.is_empty(), "the call reads the recorded cells");
+}
+
+/// The same call on the spoiled f(5) and on g(5): 10 and 11.
+#[test]
+fn c9b_the_anew_half_alone_on_a_spoiled_home_gives_the_right_values() {
+    let (w, c5, g5) = spoiled_home();
+    let asof = w.clock.now();
+    let e = w.engine();
+    assert_eq!(text(&e.check_figures_anew_only(&c5, &asof).unwrap()), "10");
+    assert_eq!(text(&e.check_figures_anew_only(&g5, &asof).unwrap()), "11");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------- the fault two above an otherwise
+
+/// Hand-writes a computed version of `cell` with `value`, citing `inputs`, and a check that names `lineage` (the mark is good: it is the
+/// store's own write).
+fn plant(
+    w: &World,
+    cell: &Cell,
+    value: &str,
+    inputs: Vec<String>,
+    like: &datumesh_core::Receipt,
+    lineage: &Lineage,
+) -> String {
+    let receipt = ReceiptBuilder::new()
+        .cell(cell.clone())
+        .value(num(value))
+        .valid(like.valid().clone())
+        .asof(like.asof())
+        .tx(like.tx())
+        .issued(like.issued())
+        .publisher(like.publisher())
+        .signer_host(like.signer_host())
+        .inputs(inputs)
+        .licence(like.licence())
+        .summary("planted")
+        .sign(&key_for(MESH))
+        .unwrap();
+    let h = w.store.put_receipt(&receipt_json(&receipt)).unwrap();
+    let horizon = w.store.seq_horizon().unwrap();
+    w.store.put_computed_checked(&cell.id(), like.tx(), &h, lineage, (horizon, &w.clock.now())).unwrap();
+    h
+}
+
+/// q over p over d = otherwise(e, b); e faults while sa = 0. a bad (0), b 10: d, p, q are 10; then a good (1): they must be 5. The store state of
+/// the fault written by hand: the checks of p and q name only b (e faulted when p was made, and a fault leaves no trace), and their marks are
+/// good. `get` of q is 10, wrong; the call names q, and p, and `lowest` of q is the lowest of them that differs (p), found although e faulted
+/// when p was made. d, asked directly, is right.
+#[test]
+fn c10_a_fault_two_levels_above_an_otherwise_is_named_with_the_lowest_that_differs() {
+    let w = world();
+    put(&w, SA, "ka", "0", &t(10, 1));
+    let hb = put(&w, SB, "kb", "10", &t(10, 2));
+    let d = fig(&w, SAFE, None);
+    assert_eq!(value_of(&w, &d), "10", "setup: d, made while e faulted");
+    let rd = datumesh_core::Receipt::from_json(
+        &w.store
+            .receipt(
+                &w.engine()
+                    .get(
+                        &datumesh_core::CellRef {
+                            ns: d.ns.clone(),
+                            fn_name: d.fn_name.clone(),
+                            args: d.args.clone(),
+                            asof: None,
+                        },
+                        None,
+                    )
+                    .map(|a| receipt_of(&a).hash().to_string())
+                    .unwrap(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    put(&w, SA, "ka", "1", &t(11, 0));
+    let fn_b = w.cell(SB, &[("kb", num("1"))]).fn_hash;
+    let b_only = Lineage {
+        fns: vec![fn_b.clone()],
+        names: vec![SB.to_string()],
+        name_fns: vec![fn_b],
+        hosts: vec![RATES.to_string()],
+        input_licences: vec!["CC-BY-4.0".to_string()],
+    };
+    let _ = hb;
+    let (p, q) = (fig(&w, ABOVE, None), fig(&w, ABOVE2, None));
+    let hp = plant(&w, &p, "10", vec![rd.hash().to_string()], &rd, &b_only);
+    plant(&w, &q, "10", vec![hp], &rd, &b_only);
+    assert_eq!(value_of(&w, &q), "10", "setup: with a good mark get of q is wrong");
+    assert_eq!(value_of(&w, &d), "5", "and d, asked directly, is right");
+    let figs = w.engine().check_figures(&[q.clone(), p.clone(), d.clone()], None).unwrap();
+    assert!(figs[0].differs(), "q is named: {:?}", figs[0]);
+    assert_eq!((text(&figs[0].today), text(&figs[0].anew)), ("10".to_string(), "5".to_string()));
+    assert!(figs[1].differs(), "p is named: {:?}", figs[1]);
+    assert!(!figs[2].differs(), "d is not: {:?}", figs[2]);
+    assert_eq!(
+        figs[0].lowest.as_ref().map(|l| l.cell.clone()),
+        Some(p),
+        "`lowest` of q is the lowest of them that differs"
+    );
 }

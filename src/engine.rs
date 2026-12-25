@@ -627,6 +627,12 @@ impl Engine {
             req.flush()?;
             Ok(done)
         })();
+        // A question that ended in an error still moves the checks it had proved: asked again, it goes on from there.
+        if result.is_err() {
+            if let Err(e) = req.write_moves() {
+                tracing::warn!(target: "datumesh_engine", error = %e, "the checks the question had proved are not moved");
+            }
+        }
         // Stopped at the limit: what was finished is kept, when the engine keeps it, and the error stands.
         let stopped = matches!(result, Err(EngineError::BudgetExceeded { .. } | EngineError::WorkExceeded { .. }));
         if let Some(most) = self.keep_at_limit.filter(|_| stopped && !unsigned) {

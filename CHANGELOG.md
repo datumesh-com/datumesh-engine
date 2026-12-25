@@ -12,6 +12,9 @@ moved only when it names everything the new proof rested on, and a caught fault 
 functions of different signatures, a question between the two changes, and a process that did not see the first. Datumesh 0.7.1
 has it. **Checks already moved wrongly stay in the store**: they need a store that no longer trusts them.
 
+**The checks of figures proved again are written together**, up to 256 in a transaction, instead of a commit for each, also when the
+question ends in an error (requires datumesh-store 0.8.3). A list that several figures of a question read is proved once in it.
+
 **A slice of a computed function at given cells** (provisional, the class layer; SPEC 15.13): `Inputs::read_slice_at(fn_name,
 pattern, cells)` reads the cells the runtime names in place of the function's extent. The entry is a slice's as any other; the
 manifest of such a read is always stored, since no extent gives its members again. A provided method: no implementer changes.

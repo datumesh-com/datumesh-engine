@@ -417,6 +417,21 @@ struct Backfill {
     check: (datumesh_store::Lineage, i64, String),
 }
 
+/// A lineage check to move: the version it is of, where the check was read, the horizon and as-of instant the version was
+/// proved at (taken before the proof read anything, so that it holds whenever it is written), and what the proof rested
+/// on when the check does not name all of it.
+struct Moved {
+    cell_id: String,
+    tx: String,
+    asof: String,
+    read: (i64, String),
+    checked: (i64, String),
+    lineage: Option<datumesh_store::Lineage>,
+}
+
+/// A slice entry found to stand by this request: the read, and the name and function hash its reader relies on.
+type Proved = (Arc<SliceRead>, Option<(String, Option<String>)>, String);
+
 enum State {
     /// Not looked at yet: an answer the memo dropped (a stored version it rested on changed)
     /// is rechecked first; else the store's computed version answering as of the asof.
@@ -450,9 +465,9 @@ struct Frame {
     /// The stored version this frame found has no lineage check row (store 0.7.4): a recheck that keeps it
     /// queues the row (see [`Req::keep_check`]).
     unchecked: bool,
-    /// The lineage of the check row of the stored version this frame found, when it has one: the check moves only when
-    /// it names what the proof rested on (see [`Req::keep_check`]).
-    held: Option<datumesh_store::Lineage>,
+    /// The check row of the stored version this frame found, when it has one: the check moves only when it names what the
+    /// proof rested on, and from where it was read (see [`Req::keep_check`]).
+    held: Option<datumesh_store::CheckRow>,
 }
 
 /// A publisher's declarations, and when its key document was validated.
@@ -472,6 +487,10 @@ pub(crate) struct Req<'e> {
     fresh: Vec<Fresh>,
     /// The lineage checks to write for stored versions found fresh that have none (see [`Backfill`]).
     backfill: Vec<Backfill>,
+    /// The checks to move, written together ([`Req::write_moves`]).
+    moves: Vec<Moved>,
+    /// The slice entries this request found to stand, by asof and entry: proved once, however many readers cite one.
+    proved: HashMap<(String, String), Proved>,
     /// The slices the request read fresh, by entry: their manifests and member-set rows are
     /// written by [`Req::flush`] under the engine's manifest policy.
     slice_reads: BTreeMap<String, Arc<SliceRead>>,
@@ -632,6 +651,8 @@ impl<'e> Req<'e> {
             slices: HashMap::new(),
             fresh: Vec::new(),
             backfill: Vec::new(),
+            moves: Vec::new(),
+            proved: HashMap::new(),
             slice_reads: BTreeMap::new(),
             written: 0,
             publishers: HashMap::new(),
@@ -1353,7 +1374,7 @@ impl<'e> Req<'e> {
             Err(e) => return Err(StoreError::new("held_check", e).into()),
         };
         f.unchecked = version.is_some() && check.is_none();
-        f.held = check.as_ref().map(|c| c.lineage.clone());
+        f.held = check.clone();
         f.state = match version {
             Some(v) => {
                 let cand = self.eng.parsed(&v.receipt_hash, &bytes)?;
@@ -1558,7 +1579,7 @@ impl<'e> Req<'e> {
     /// value came out equal keeps the receipt of the inputs it was first computed from, though it now rests on others
     /// (`if a then b else c`, `a` changed, `b` and `c` equal): moved with the lineage it was born with, the check would not
     /// see a change of the new inputs, and the version, and every version above it, would be served for good. What the
-    /// check does not name is added to it ([`datumesh_store::Store::widen_check`]). A store that cannot leaves the check as
+    /// check does not name is added to it ([`datumesh_store::CheckMove::widen`]). A store that cannot leaves the check as
     /// it is: what changed keeps it from being fresh, so later requests walk, which is right however often.
     ///
     /// A version without a check gets the one the computation would have written ([`Req::check_for`]), by the flush.
@@ -1588,15 +1609,43 @@ impl<'e> Req<'e> {
             return Ok(());
         };
         let (lineage, seq, at) = check;
-        let (op, moved) = if names_all(held, &lineage) {
-            ("record_checked", self.eng.store.record_checked(&f.id, r.tx(), r.asof(), seq, &at))
-        } else {
-            ("widen_check", self.eng.store.widen_check(&f.id, r.tx(), r.asof(), &lineage, (seq, at.as_str())))
-        };
-        match moved {
-            Ok(()) | Err(datumesh_store::Error::Unsupported(_)) => Ok(()),
-            Err(e) => Err(StoreError::new(op, e).into()),
+        self.moves.push(Moved {
+            cell_id: f.id.clone(),
+            tx: r.tx().to_string(),
+            asof: r.asof().to_string(),
+            read: (held.checked_seq, held.checked_recorded.clone()),
+            checked: (seq, at),
+            lineage: (!names_all(&held.lineage, &lineage)).then_some(lineage),
+        });
+        if self.moves.len() >= VERSIONS_AT_ONCE {
+            self.write_moves()?;
         }
+        Ok(())
+    }
+
+    /// Writes the checks to move, together: a commit for each figure proved again cost more than the proof. What was
+    /// proved holds whatever becomes of the request, so one that ends in an error writes them too.
+    pub(crate) fn write_moves(&mut self) -> Result<(), EngineError> {
+        let moves = std::mem::take(&mut self.moves);
+        for chunk in moves.chunks(VERSIONS_AT_ONCE) {
+            let items: Vec<datumesh_store::CheckMove<'_>> = chunk
+                .iter()
+                .map(|m| {
+                    let (read, checked) = ((m.read.0, m.read.1.as_str()), (m.checked.0, m.checked.1.as_str()));
+                    let item = datumesh_store::CheckMove::new(&m.cell_id, &m.tx, &m.asof, read, checked);
+                    match &m.lineage {
+                        Some(l) => item.widen(l),
+                        None => item,
+                    }
+                })
+                .collect();
+            match self.eng.store.record_checked_many(&items) {
+                Ok(()) => {}
+                Err(datumesh_store::Error::Unsupported(_)) => return Ok(()),
+                Err(e) => return Err(StoreError::new("record_checked_many", e).into()),
+            }
+        }
+        Ok(())
     }
 
     /// The lineage check written with a new computed version of frame `f` (none for a dependent
@@ -1763,6 +1812,24 @@ impl<'e> Req<'e> {
     /// Whether the slice entry `entry` of a version (its manifest from the store) has the
     /// same members, or members with the same values, as of `asof`.
     fn check_entry(&mut self, entry: &str, asof: &str) -> Result<Check, EngineError> {
+        if self.scope.is_some() {
+            return self.prove_entry(entry, asof);
+        }
+        let key = (asof.to_string(), entry.to_string());
+        if let Some((read, name, hash)) = self.proved.get(&key).cloned() {
+            // The work a check of it counts, for each reader.
+            self.budget.work(1 + read.members.len() as u64).map_err(|e| engine_error(e, entry))?;
+            return Ok(Check::Same(Rd::Slice(read), name, hash));
+        }
+        let check = self.prove_entry(entry, asof)?;
+        if let Check::Same(Rd::Slice(read), name, hash) = &check {
+            self.proved.insert(key, (read.clone(), name.clone(), hash.clone()));
+        }
+        Ok(check)
+    }
+
+    /// [`Req::check_entry`], for the first reader that asks.
+    fn prove_entry(&mut self, entry: &str, asof: &str) -> Result<Check, EngineError> {
         // A scenario never reuses a row.
         let row = if self.scope.is_some() { None } else { self.member_set(entry)? };
         if let Some(row) = &row {
@@ -3187,6 +3254,7 @@ impl<'e> Req<'e> {
             self.slice_reads.clear();
             return Ok(());
         }
+        self.write_moves()?;
         self.drop_stale_fresh()?;
         // Nothing is written when a receipt would be (SPEC 9.9): the store refuses the receipts
         // under a suspended namespace, and the manifests (not refused) are not written before.

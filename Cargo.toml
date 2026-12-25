@@ -282,3 +282,7 @@ required-features = ["native-test"]
 [[test]]
 name = "whatif_not_reached"
 required-features = ["native-test"]
+
+[[test]]
+name = "given_members_proved"
+required-features = ["native-test"]

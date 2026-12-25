@@ -10,8 +10,12 @@
 //! PostgreSQL only; public API of v0.7.1 and v0.8.1 (`World`, `descriptor`, `put_descriptor`, a native function registered by its
 //! hash, `engine_with`/`builder`, `clock`) plus raw SQL through `TestDb::client`: `bind_name` itself cannot be held open between
 //! its stamp and its commit (it is one call), so the two rows are inserted by hand as it inserts them. Every wrong answer is
-//! collected and listed at the end, as in signed_ahead.rs. By reading, the old figure is expected on the present tree and on both
-//! tags (the lineage check written at the first read covers a binding dated before it was committed).
+//! collected and listed at the end, as in signed_ahead.rs.
+//!
+//! Kept as a GUARD: measured on 25 Dec 2026, on none of the four engines (fresh, long-lived, long-lived with `memo_capacity(0)`,
+//! and the control) does the forced order give a wrong figure. The fault the implementer proved is not this race: it is a
+//! definition dated before a figure was worked out and stored after it, with no open transaction at all; that is
+//! tests/late_definition.rs.
 //!
 //! The random walk in kept_worked_out.rs keeps its clock half a second after each event so that no read and no event share an
 //! instant: equal instants, and a binding committed after its stamp, are this test's subject.

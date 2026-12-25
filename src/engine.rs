@@ -106,6 +106,8 @@ pub struct EngineBuilder {
     pub(crate) accepted: BTreeSet<String>,
     pub(crate) manifests: ManifestPolicy,
     pub(crate) store_past_reads: bool,
+    pub(crate) keep_at_limit: bool,
+    pub(crate) keep_at_limit_most: usize,
 }
 
 impl EngineBuilder {
@@ -120,6 +122,28 @@ impl EngineBuilder {
     /// stores only the slice definitions (once per slice) (CONTRACT-guard-patch G10).
     pub fn store_past_reads(mut self, store: bool) -> Self {
         self.store_past_reads = store;
+        self
+    }
+
+    /// Whether a question that stops at its limit ([`fuel`](EngineBuilder::fuel) or
+    /// [`work_limit`](EngineBuilder::work_limit)) keeps the figures it had finished (default false: it stores nothing).
+    ///
+    /// On, each computed cell that was complete is stored and memoised as a question that ends stores it, its receipt
+    /// signed when it was finished; the cell that stopped and those waiting for it are not. The error is the same, and
+    /// [`kept_at_limit`](crate::kept_at_limit) says how many were kept. Asked again, the question finds them held and goes
+    /// on from there. At most 10,000 cells new in the question are kept at one stop, the first finished. A read that
+    /// stores nothing ([`store_past_reads`](EngineBuilder::store_past_reads)) keeps nothing, nor does a scenario, nor a
+    /// question that fails for another reason. When keeping fails, the answer is the limit's error all the same.
+    /// Provisional.
+    pub fn keep_at_limit(mut self, keep: bool) -> Self {
+        self.keep_at_limit = keep;
+        self
+    }
+
+    /// The most cells kept at one stop, in place of 10,000: for tests.
+    #[cfg(feature = "native-test")]
+    pub fn keep_at_limit_most(mut self, cells: usize) -> Self {
+        self.keep_at_limit_most = cells;
         self
     }
 
@@ -270,6 +294,7 @@ impl EngineBuilder {
             clock: self.clock,
             manifests: self.manifests,
             store_past_reads: self.store_past_reads,
+            keep_at_limit: self.keep_at_limit.then_some(self.keep_at_limit_most),
             accepted: RwLock::new(self.accepted),
             memo: Memo::new(Limits { entries: self.memo_capacity, members: self.kept_members, bytes: self.kept_bytes }),
             memo_through: AtomicI64::new(MEMO_THROUGH_UNKNOWN),
@@ -301,6 +326,8 @@ pub struct Engine {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) manifests: ManifestPolicy,
     pub(crate) store_past_reads: bool,
+    /// The most cells kept when a question stops at its limit; `None`: nothing is kept.
+    pub(crate) keep_at_limit: Option<usize>,
     /// The accepted restricted licences (E1), read by every licence decision and replaced by
     /// [`Engine::set_accepted_licences`].
     pub(crate) accepted: RwLock<BTreeSet<String>>,
@@ -348,6 +375,8 @@ fn python_stand_in(bytes: &[u8]) -> Option<FunctionDescriptor> {
 /// The memo's order number before the engine is told one.
 pub(crate) const MEMO_THROUGH_UNKNOWN: i64 = i64::MIN;
 const DESCRIPTOR_CACHE: usize = 10_000;
+/// The most cells kept at one stop ([`EngineBuilder::keep_at_limit`]): it bounds how long the refused question is held up.
+const KEPT_AT_A_STOP: usize = 10_000;
 const RECEIPT_CACHE: usize = 100_000;
 /// The parsed receipts cached take at most this part of [`EngineBuilder::kept_bytes`], beside it.
 const RECEIPT_SHARE: usize = 4;
@@ -432,6 +461,8 @@ impl Engine {
             accepted: BTreeSet::new(),
             manifests: ManifestPolicy::Store,
             store_past_reads: true,
+            keep_at_limit: false,
+            keep_at_limit_most: KEPT_AT_A_STOP,
         }
     }
 
@@ -596,6 +627,22 @@ impl Engine {
             req.flush()?;
             Ok(done)
         })();
+        // Stopped at the limit: what was finished is kept, when the engine keeps it, and the error stands.
+        let stopped = matches!(result, Err(EngineError::BudgetExceeded { .. } | EngineError::WorkExceeded { .. }));
+        if let Some(most) = self.keep_at_limit.filter(|_| stopped && !unsigned) {
+            let kept = req.keep_finished(most).unwrap_or_else(|e| {
+                tracing::warn!(target: "datumesh_engine", error = %e, "what the stopped question had finished is not kept");
+                0
+            });
+            crate::unstored::stopped(kept);
+            if kept > 0 {
+                self.memo.end(start, &req.learned);
+                req.keep_lists();
+            } else {
+                self.memo.abort(start);
+            }
+            return result;
+        }
         // An answer a past read made and did not store is not memoised: a later read must make
         // and store its own (CONTRACT-guard-patch G10).
         match &result {

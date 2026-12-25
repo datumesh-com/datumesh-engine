@@ -206,7 +206,8 @@ pub enum EngineError {
         limit: usize,
     },
     /// The request's fuel ran out: its normative fuel (SPEC 15.12) exceeds the limit. Nothing
-    /// was stored for the request.
+    /// was stored for the request, unless the engine keeps what was finished
+    /// ([`EngineBuilder::keep_at_limit`](crate::EngineBuilder::keep_at_limit)).
     BudgetExceeded {
         /// The fuel the request had.
         fuel: u64,
@@ -214,7 +215,8 @@ pub enum EngineError {
     /// The request's work ran out: every evaluation attempt (those a restart discarded
     /// included) and the engine's validation reads, which bound its total cost beyond the
     /// normative fuel ([`EngineBuilder::work_limit`](crate::EngineBuilder::work_limit)).
-    /// Nothing was stored for the request. Since 0.3.0.
+    /// Nothing was stored for the request, unless the engine keeps what was finished
+    /// ([`EngineBuilder::keep_at_limit`](crate::EngineBuilder::keep_at_limit)). Since 0.3.0.
     WorkExceeded {
         /// The work limit.
         limit: u64,
@@ -327,10 +329,10 @@ impl fmt::Display for EngineError {
             EngineError::Cycle { path } => write!(f, "cycle: {}", path.join(" -> ")),
             EngineError::DepthExceeded { limit } => write!(f, "evaluation deeper than the limit of {limit}"),
             EngineError::BudgetExceeded { fuel } => {
-                write!(f, "evaluation needs more than its fuel of {fuel}; nothing was stored")
+                write!(f, "evaluation needs more than its fuel of {fuel}")
             }
             EngineError::WorkExceeded { limit } => {
-                write!(f, "evaluation needs more work than its limit of {limit}; nothing was stored")
+                write!(f, "evaluation needs more work than its limit of {limit}")
             }
             EngineError::NameUnresolved { fn_name, asof } => write!(f, "{fn_name} has no binding as of {asof}"),
             EngineError::Store(e) => e.fmt(f),

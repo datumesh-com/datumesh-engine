@@ -222,6 +222,7 @@ pub fn datumesh_engine::EngineBuilder::summary(self, impl core::ops::function::F
 pub fn datumesh_engine::EngineBuilder::work_limit(self, u64) -> Self
 impl core::fmt::Debug for datumesh_engine::EngineBuilder
 pub fn datumesh_engine::EngineBuilder::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn datumesh_engine::EngineBuilder::keep_at_limit(self, bool) -> Self
 #[non_exhaustive] pub struct datumesh_engine::FnBinding
 pub datumesh_engine::FnBinding::descriptor: alloc::rcs::arc::Arc<datumesh_core::descriptor::FunctionDescriptor>
 pub datumesh_engine::FnBinding::fn_hash: alloc::string::String
@@ -391,5 +392,6 @@ pub fn datumesh_engine::Runtime::evaluate(&self, &datumesh_core::descriptor::Fun
 pub fn datumesh_engine::Runtime::lang(&self) -> &str
 pub fn datumesh_engine::also_computed(alloc::vec::Vec<datumesh_core::model::Args>)
 pub fn datumesh_engine::keep_unstored<T>(impl core::ops::function::FnOnce() -> T) -> (T, datumesh_engine::Unstored)
+pub fn datumesh_engine::kept_at_limit<T>(impl core::ops::function::FnOnce() -> T) -> (T, core::option::Option<u64>)
 pub type datumesh_engine::SlicePattern = alloc::collections::btree::map::BTreeMap<alloc::string::String, datumesh_engine::Pattern>
 pub type datumesh_engine::SummaryFn = (dyn core::ops::function::Fn(&datumesh_core::model::Cell) -> alloc::string::String + core::marker::Send + core::marker::Sync)

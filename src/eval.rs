@@ -469,6 +469,8 @@ pub(crate) struct Req<'e> {
     /// The slices the request read fresh, by entry: their manifests and member-set rows are
     /// written by [`Req::flush`] under the engine's manifest policy.
     slice_reads: BTreeMap<String, Arc<SliceRead>>,
+    /// How many new receipts [`Req::flush`] stored.
+    written: usize,
     /// The declarations of each publisher host (SPEC 9.2), read from the store once per
     /// request: `None` when the store has no key document for the host, or one without.
     publishers: HashMap<String, Publisher>,
@@ -586,6 +588,7 @@ impl<'e> Req<'e> {
             fresh: Vec::new(),
             backfill: Vec::new(),
             slice_reads: BTreeMap::new(),
+            written: 0,
             publishers: HashMap::new(),
             learned: Vec::new(),
             budget: Budget::with_work(eng.fuel, eng.work_limit),
@@ -3071,6 +3074,36 @@ impl<'e> Req<'e> {
         }
     }
 
+    /// Stores the cells this request had finished when it stopped at its limit, at most `most` of them, as
+    /// [`flush`](Req::flush) stores those of a request that ends; how many. The first finished: a cell's inputs are finished
+    /// before it, so they are always among them. What waited, and the cell it stopped at, never got here. Cells held
+    /// before are not among them: they are not made anew.
+    pub(crate) fn keep_finished(&mut self, most: usize) -> Result<usize, EngineError> {
+        if self.stores_nothing() {
+            return Ok(0);
+        }
+        if self.fresh.len() > most {
+            let dropped: HashSet<String> = self.fresh.drain(most..).map(|f| f.hash).collect();
+            // Only the lists that a kept receipt cites.
+            let cited: HashSet<&str> = self
+                .fresh
+                .iter()
+                .flat_map(|f| &f.inputs)
+                .filter_map(|u| match u {
+                    Use::Slice(s) => Some(s.entry.as_str()),
+                    Use::Cell { .. } => None,
+                })
+                .collect();
+            self.slice_reads.retain(|entry, _| cited.contains(entry.as_str()));
+            // Nothing memoised rests on a receipt that is not stored.
+            self.learned.retain(|e| matches!(e, Entry::Value(a) if !dropped.contains(&a.hash)));
+            self.to_keep.clear();
+            self.backfill.clear();
+        }
+        self.flush()?;
+        Ok(self.written)
+    }
+
     /// Writes the request's new manifests, receipts and computed versions: manifests and
     /// receipts first (inputs before the receipts reading them), then the versions.
     pub(crate) fn flush(&mut self) -> Result<(), EngineError> {
@@ -3196,6 +3229,7 @@ impl<'e> Req<'e> {
                 .collect();
             self.eng.store.put_computed_many(&items).map_err(|e| StoreError::new("put_check_if_absent", e))?;
         }
+        self.written = self.fresh.len();
         self.fresh.clear();
         self.slice_reads.clear();
         Ok(())

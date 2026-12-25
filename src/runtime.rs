@@ -295,7 +295,8 @@ pub trait Inputs {
 /// request fails with `BudgetExceeded` exactly when its normative fuel exceeds the limit.
 /// Separately the request's **work** (every attempt, those discarded by a restart included,
 /// and the engine's validation reads) has a limit of its own, which bounds the total cost.
-/// When either runs out, the request fails and stores nothing.
+/// When either runs out, the request fails and stores nothing (unless the engine keeps what was finished,
+/// [`EngineBuilder::keep_at_limit`](crate::EngineBuilder::keep_at_limit)).
 pub struct Budget {
     meter: Arc<Mutex<Meter>>,
 }

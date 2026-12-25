@@ -1,6 +1,7 @@
-//! What a read that stores nothing made (since 0.8.1): [`keep_unstored`].
+//! What a read that stores nothing made (since 0.8.1): [`keep_unstored`]; and how much a question that stopped at its limit
+//! kept: [`kept_at_limit`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 /// The receipts and slice manifests that reads which store nothing made while [`keep_unstored`] ran, as
@@ -60,6 +61,40 @@ pub fn keep_unstored<T>(f: impl FnOnce() -> T) -> (T, Unstored) {
     }
     KEPT.with(|k| *k.borrow_mut() = outer);
     (out, kept)
+}
+
+thread_local! {
+    /// While [`kept_at_limit`] runs: what the questions that stopped kept, none while none stopped.
+    static AT_LIMIT: Cell<Option<Option<u64>>> = const { Cell::new(None) };
+}
+
+/// Runs `f` and returns its result with how many computed cells were kept by the questions that stopped at their limit
+/// on this thread while it ran, in engines that keep them
+/// ([`EngineBuilder::keep_at_limit`](crate::EngineBuilder::keep_at_limit)): `None` when no such question stopped (one of an
+/// engine that keeps nothing included), `Some(0)` when one stopped and had finished none, so that asking it again stops at
+/// the same place. Nested calls each get what happened inside them, and the outer one too. Provisional.
+pub fn kept_at_limit<T>(f: impl FnOnce() -> T) -> (T, Option<u64>) {
+    /// Puts back the outer count, with what was counted inside, when `f` ends or panics.
+    struct Outer(Option<Option<u64>>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            let inner = AT_LIMIT.take().flatten();
+            AT_LIMIT.set(self.0.map(|outer| match (outer, inner) {
+                (None, None) => None,
+                (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+            }));
+        }
+    }
+    let _outer = Outer(AT_LIMIT.replace(Some(None)));
+    let out = f();
+    (out, AT_LIMIT.get().flatten())
+}
+
+/// A question of an engine that keeps what is finished stopped at its limit, having kept `cells`.
+pub(crate) fn stopped(cells: usize) {
+    if let Some(counted) = AT_LIMIT.get() {
+        AT_LIMIT.set(Some(Some(counted.unwrap_or(0) + cells as u64)));
+    }
 }
 
 /// Whether [`keep_unstored`] runs on this thread.

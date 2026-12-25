@@ -12,6 +12,11 @@ manifest of such a read is always stored, since no extent gives its members agai
 each cell in the order asked, each with its own error and its own fuel. What they share is evaluated once. One that ran out of
 fuel is asked once more after the others. As a scenario, it writes nothing.
 
+**What a question had finished when it stopped at its limit can be kept** (provisional): `EngineBuilder::keep_at_limit(true)`, off
+by default. The computed cells that were complete are stored and memoised as a question that ends stores them, at most 10,000 new
+ones at a stop, and the same question asked again goes on from them; `kept_at_limit(f)` says how many. The error and the limit are
+the same. The texts of `BudgetExceeded` and `WorkExceeded` no longer end with "nothing was stored".
+
 **A scenario no longer lists what its change cannot reach.** Before a what-if evaluates its cell, it puts the cells the change
 can reach in order, from the receipts. It listed the members of every slice those receipts cite, once for each receipt; now it
 lists no slice of a function that reaches no override (a stored one never does), and any other once. No answer changes.

@@ -288,7 +288,9 @@
 //! the limit. The total work, discarded attempts and validation reads included, has its own
 //! limit ([`EngineBuilder::work_limit`], default 16 times the fuel:
 //! [`EngineError::WorkExceeded`]). When either runs out nothing is stored: new receipts,
-//! manifests and versions are written only after a request has succeeded.
+//! manifests and versions are written only after a request has succeeded. An engine told to
+//! ([`EngineBuilder::keep_at_limit`], provisional) stores the cells that were finished when it
+//! stopped, so that the same request asked again goes on from them ([`kept_at_limit`]).
 //!
 //! Evaluations run one at a time per engine, so concurrent requests for the same uncomputed
 //! cell evaluate it once: the second finds the first's answer. Answers from the memo and of
@@ -376,5 +378,5 @@ pub use engine::{
 };
 pub use error::{ConfigError, EngineError, EvalError, StoreError};
 pub use runtime::{also_computed, Budget, FnBinding, Input, Inputs, Member, Pattern, Runtime, SlicePattern};
-pub use unstored::{keep_unstored, Unstored};
+pub use unstored::{keep_unstored, kept_at_limit, Unstored};
 pub use whatif::{Overrides, ScenarioAnswer, ScenarioOverride, Solve};

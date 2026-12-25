@@ -37,6 +37,9 @@ pub(crate) const MIN_INSTANT: &str = "0001-01-01T00:00:00.000000Z";
 /// The latest instant.
 const MAX_INSTANT: &str = "9999-12-31T23:59:59.999999Z";
 
+/// The most receipts a request stores in one transaction: what another writer waits for.
+const RECEIPTS_AT_ONCE: usize = 256;
+
 /// A string just after the instant `a` and before every later instant (instants have a fixed
 /// width, so `a` followed by any character is): the exclusive end of an interval holding at
 /// `a` only.
@@ -2477,11 +2480,11 @@ impl<'e> Req<'e> {
         }
         if let Some(p) = existing {
             // The stored version stands for this answer: its check is moved as a recheck's is.
-            if cand.as_ref().is_some_and(|c| c.receipt.hash() == p.receipt.hash()) {
-                if !self.holds_until(f, &facts.hi, facts.lin.as_ref(), &facts.names)? {
-                    self.record_checked(f, &p.receipt)?;
-                    self.queue_backfill(f, &p.receipt, facts.lin.as_ref(), &facts.names, &licences, how.dependent);
-                }
+            if cand.as_ref().is_some_and(|c| c.receipt.hash() == p.receipt.hash())
+                && !self.holds_until(f, &facts.hi, facts.lin.as_ref(), &facts.names)?
+            {
+                self.record_checked(f, &p.receipt)?;
+                self.queue_backfill(f, &p.receipt, facts.lin.as_ref(), &facts.names, &licences, how.dependent);
             }
             let r = &p.receipt;
             return Ok(Arc::new(Ans {
@@ -2923,8 +2926,18 @@ impl<'e> Req<'e> {
             // Each put has committed.
             s.recorded.store(true, Ordering::Release);
         }
-        for f in &self.fresh {
-            self.eng.store.put_receipt(&f.bytes).map_err(|e| StoreError::new("put_receipt", e))?;
+        // Inputs first, many in one transaction (`put_cells` without versions checks each as `put_receipt` does); all of
+        // them before the first version below, which names one.
+        for chunk in self.fresh.chunks(RECEIPTS_AT_ONCE) {
+            let put = match chunk {
+                [one] => self.eng.store.put_receipt(&one.bytes).map(|_| ()),
+                many => {
+                    let items: Vec<datumesh_store::CellWrite<'_>> =
+                        many.iter().map(|f| datumesh_store::CellWrite::new(&f.bytes, None)).collect();
+                    self.eng.store.put_cells(&items).map(|_| ())
+                }
+            };
+            put.map_err(|e| StoreError::new("put_receipt", e))?;
         }
         for f in self.fresh.iter().filter(|f| f.computed) {
             let written = match &f.check {

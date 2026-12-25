@@ -178,3 +178,7 @@ required-features = ["native-test"]
 [[test]]
 name = "kept_new_way"
 required-features = ["native-test"]
+
+# CI ON THIS BRANCH ONLY, never in a release: the repair of kept figures, until its versions are on crates.io.
+[patch.crates-io]
+datumesh-store = { git = "https://github.com/datumesh-com/datumesh-store", rev = "87ee3cc8f150994c34ff7e3668fbb94da46f0e89" }

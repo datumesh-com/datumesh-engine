@@ -387,6 +387,12 @@ impl Budget {
         self.lock().exhausted != Exhausted::No
     }
 
+    /// Whether what ran out is the request's fuel ([`limit`](Budget::limit)), and not its work, which is this engine's
+    /// own bound: [`EvalError::BudgetExceeded`] is the runtime's error for both.
+    pub fn is_out_of_fuel(&self) -> bool {
+        self.lock().exhausted == Exhausted::Fuel
+    }
+
     pub(crate) fn exhausted(&self) -> Exhausted {
         self.lock().exhausted
     }

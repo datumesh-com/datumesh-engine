@@ -22,7 +22,7 @@ mod common;
 
 use common::*;
 use datumesh_core::{Args, Fault};
-use datumesh_engine::{Answer, Engine, EngineError};
+use datumesh_engine::{Answer, Engine, EngineError, ManifestPolicy, Overrides};
 
 #[path = "kept_lists_support/mod.rs"]
 mod kept_support;
@@ -283,4 +283,70 @@ fn the_balances_receipt_hash_is_unchanged_when_nothing_moved_after_a_restart_and
     put(w, VALF, "GBP", 11, 2);
     catch_up(&e, w);
     assert_ne!(receipt_of(&ask(&e, w, BAL, 1).unwrap()).hash(), h);
+}
+
+fn engine_with_policy(w: &World, policy: ManifestPolicy) -> std::sync::Arc<Engine> {
+    let e = w.engine_with(|b| b.work_limit(WORK).manifests(policy));
+    e.memo_known_through(w.store.seq_horizon().unwrap());
+    e
+}
+
+/// The balance reads total at a list that is exactly its extent (the keys of the stored slice, all three rows); stored; then a
+/// new engine on the same store; USD leaves the list and its own total now ends in an engine error (b, Unlicensed; d, too
+/// costly): the balance is the figure over GBP and JPY, not that error; also as a plain what-if after the restart (the row is
+/// looked up separately there); with `ManifestPolicy::Store` and `MemberSetOnly`.
+#[test]
+fn a_list_equal_to_the_extent_whose_row_leaves_and_ends_in_an_engine_error_is_not_an_error() {
+    for policy in [ManifestPolicy::Store, ManifestPolicy::MemberSetOnly] {
+        for fail in [Fail::Unlicensed, Fail::Costly] {
+            let x = world();
+            let w = &x.w;
+            let e = engine_with_policy(w, policy);
+            assert_eq!(value(&e, w, BAL, 1), 20 + 40 + 60 + 1, "{policy:?} {fail:?}: the list is the extent");
+            x.withdraw();
+            make_fail(w, fail);
+            let fresh = engine_with_policy(w, policy);
+            assert_eq!(value(&fresh, w, BAL, 1), 20 + 40 + 1, "{policy:?} {fail:?}: a new engine on the store");
+            let again = engine_with_policy(w, policy);
+            let over = Overrides::new().value(w.cellref(VALF, &[("q", text("GBP"))]), num("50"));
+            let s = again
+                .whatif(&w.cellref(BAL, &[("k", num("2"))]), Some(AFTER), &over, None)
+                .unwrap_or_else(|e| panic!("{policy:?} {fail:?}: a what-if after the restart is not an error: {e:?}"));
+            assert_eq!(int(&s.value) as i64, 100 + 40 + 2, "{policy:?} {fail:?}: the what-if figure");
+        }
+    }
+}
+
+/// The member-set row of a slice read at given cells has `seen_seq` 1; one read by its extent keeps 0. Two different member
+/// sets: the extent read first (all three rows: 0), then USD leaves and the given list {GBP, JPY} is read (1). (The row is
+/// written once per entry: the same member set read by its extent first would stay 0, a known remainder, not tested.)
+#[test]
+fn a_given_list_has_seen_seq_1_and_an_extent_list_keeps_0() {
+    for policy in [ManifestPolicy::Store, ManifestPolicy::MemberSetOnly] {
+        let x = world();
+        let w = &x.w;
+        let e = engine_with_policy(w, policy);
+        let total_fn = w.cell(TOTAL, &[("q", text("GBP"))]).fn_hash;
+        let row_of_total = |r: &datumesh_core::Receipt| {
+            let found: Vec<_> = r
+                .inputs()
+                .iter()
+                .filter(|i| i.starts_with("slice:"))
+                .filter_map(|i| w.store.member_set(i).unwrap())
+                .filter(|row| row.fn_hash == total_fn)
+                .collect();
+            assert_eq!(found.len(), 1, "{policy:?}: one member-set row of total in {:?}", r.inputs());
+            found.into_iter().next().unwrap()
+        };
+        let by_extent = receipt_of(&ask(&e, w, FULL, 1).unwrap());
+        let y = row_of_total(&by_extent);
+        assert_eq!((y.members, y.seen_seq), (3, 0), "{policy:?}: read by its extent keeps 0");
+        x.withdraw();
+        catch_up(&e, w);
+        let given = receipt_of(&ask(&e, w, BAL, 1).unwrap());
+        let g = row_of_total(&given);
+        assert_eq!(g.members, 2, "{policy:?}: the other member set");
+        assert_eq!(g.seen_seq, 1, "{policy:?}: read at given cells: 1");
+        assert_ne!(g.entry, y.entry);
+    }
 }

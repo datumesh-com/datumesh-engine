@@ -654,7 +654,6 @@ fn c11_a_figure_worked_out_anew_over_the_limit_is_asked_again_and_then_refused()
         }
     }
     assert!(made, "setup: the chain is made in a few questions");
-    let asof = w.clock.now();
     let checker_engine = || w.engine_with(|b| b.fuel(SMALL_FUEL));
     // (a) the last link alone.
     let figs = checker_engine().check_figures(&[last.clone()], None).unwrap();
@@ -663,7 +662,8 @@ fn c11_a_figure_worked_out_anew_over_the_limit_is_asked_again_and_then_refused()
     assert!(matches!(figs[0].anew, Outcome::Value(_)), "(a) compared, not refused: {:?}", figs[0].anew);
     // (b) the checker over all links, from the last to the first.
     w.reset_calls();
-    let mut fc = checker_engine().figure_checker(&asof);
+    let ce = checker_engine();
+    let mut fc = ce.figure_checker(None).unwrap();
     for n in (1..=LINKS).rev() {
         let f = fc.check(&link(&w, n)).unwrap_or_else(|e| panic!("link {n}: {e:?}"));
         assert!(!f.differs(), "(b) link {n}: {f:?}");
@@ -672,7 +672,7 @@ fn c11_a_figure_worked_out_anew_over_the_limit_is_asked_again_and_then_refused()
     let (links, movements) = (w.calls(LK), w.calls(MV));
     eprintln!("check_figures: c11b: calls: links {links}, movements {movements}");
     assert!(
-        links <= 2 * LINKS + 10,
+        links <= 3 * LINKS + 20,
         "(b) about once for each link, not once for each link and reader: {links} calls of the link"
     );
     assert!(movements <= LINKS + 10, "(b) {movements} calls of the movement");

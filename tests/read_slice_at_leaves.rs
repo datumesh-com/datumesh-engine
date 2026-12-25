@@ -116,7 +116,7 @@ fn world() -> kept_support::Fx {
     let (vals, tx) = ([("GBP", 10), ("JPY", 20), ("USD", 30)], "2024-03-16T10:00:00.000000Z");
     for (q, v) in vals {
         for (f, value) in [(VALF, v), (DIVF, 1), (FLAGF, 1)] {
-            x.w.publish(&x.w.cell(f, &[("q", text(q))]), &value.to_string(), tx);
+            sput(&x, f, q, &value.to_string(), tx, "CC-BY-4.0");
         }
     }
     x
@@ -126,8 +126,30 @@ fn tx(n: u32) -> String {
     format!("2024-03-17T00:00:{n:02}.000000Z")
 }
 
-fn put(w: &World, f: &str, q: &str, v: i64, n: u32) {
-    w.publish(&w.cell(f, &[("q", text(q))]), &v.to_string(), &tx(n));
+/// A stored version of `f(q)` signed with the vector's key (the key document of rates.example.org in this world is the
+/// vector's, not the fixtures' own), stored and told to the world's engines.
+fn sput(x: &kept_support::Fx, f: &str, q: &str, v: &str, tx: &str, licence: &str) {
+    let cell = x.w.cell(f, &[("q", text(q))]);
+    let r = datumesh_core::ReceiptBuilder::new()
+        .cell(cell.clone())
+        .value(num(v))
+        .valid(Args::new())
+        .asof(tx)
+        .tx(tx)
+        .issued(tx)
+        .publisher(x.base.publisher())
+        .signer_host(x.base.signer_host())
+        .licence(licence)
+        .summary(format!("A value of {f}."))
+        .sign(&x.key)
+        .unwrap();
+    let h = x.w.store.put_receipt(&receipt_json(&r)).unwrap();
+    x.w.store.put_version(&cell.id(), tx, &h).unwrap();
+    x.w.notify(&cell.id());
+}
+
+fn put(x: &kept_support::Fx, f: &str, q: &str, v: i64, n: u32) {
+    sput(x, f, q, &v.to_string(), &tx(n), "CC-BY-4.0");
 }
 
 fn engine(w: &World) -> std::sync::Arc<Engine> {
@@ -165,13 +187,13 @@ enum Fail {
     Costly,
 }
 
-fn make_fail(w: &World, fail: Fail) {
+fn make_fail(x: &kept_support::Fx, fail: Fail) {
     match fail {
-        Fail::DivZero => put(w, DIVF, "USD", 0, 1),
+        Fail::DivZero => put(x, DIVF, "USD", 0, 1),
         Fail::Unlicensed => {
-            w.publish_licensed(&w.cell(DIVF, &[("q", text("USD"))]), "1", &tx(1), R1);
+            sput(x, DIVF, "USD", "1", &tx(1), R1);
         }
-        Fail::Costly => put(w, VALF, "USD", 999, 1),
+        Fail::Costly => put(x, VALF, "USD", 999, 1),
     }
 }
 
@@ -190,7 +212,7 @@ fn a_row_that_leaves_the_list_and_whose_total_fails_does_not_fail_the_balance() 
             let e = engine(w);
             assert_eq!(value(&e, w, body, 1), 20 + 40 + 60 + 1, "{body} {fail:?}: the first balance, all three rows");
             x.withdraw();
-            make_fail(w, fail);
+            make_fail(&x, fail);
             catch_up(&e, w);
             assert_eq!(value(&e, w, body, 1), 20 + 40 + 1, "{body} {fail:?}: the same cell again, from memory");
             assert_eq!(value(&e, w, body, 2), 20 + 40 + 2, "{body} {fail:?}: a new cell, from memory");
@@ -210,7 +232,7 @@ fn a_row_whose_total_has_no_value_and_who_left_by_its_flag_does_not_fail_the_bal
     let rates = 2 * (85 + 16000 + 100);
     assert_eq!(value(&e, w, BALC, 1), rates + 1);
     x.withdraw();
-    put(w, FLAGF, "USD", 0, 1);
+    put(&x, FLAGF, "USD", 0, 1);
     catch_up(&e, w);
     assert_eq!(value(&e, w, BALC, 1), 2 * (85 + 16000) + 1, "from memory");
     let fresh = engine(w);
@@ -227,7 +249,7 @@ fn a_row_that_stays_in_the_list_and_fails_fails_the_balance_as_a_slice_by_extent
             let w = &x.w;
             let e = engine(w);
             assert_eq!(value(&e, w, body, 1), 20 + 40 + 60 + 1);
-            make_fail(w, fail);
+            make_fail(&x, fail);
             catch_up(&e, w);
             let by_extent = kind(ask(&engine(w), w, FULL, 1));
             for (path, engine) in [("memory", e.clone()), ("store", self::engine(w))] {
@@ -271,7 +293,7 @@ fn the_balances_receipt_hash_is_unchanged_when_nothing_moved_after_a_restart_and
     let h = receipt_of(&ask(&e, w, BAL, 1).unwrap()).hash().to_string();
     assert_eq!(receipt_of(&ask(&e, w, BAL, 1).unwrap()).hash(), h, "nothing moved");
     assert_eq!(receipt_of(&ask(&engine(w), w, BAL, 1).unwrap()).hash(), h, "after a restart");
-    put(w, VALF, "GBP", 10, 1); // the same value again, a later version
+    put(&x, VALF, "GBP", 10, 1); // the same value again, a later version
     catch_up(&e, w);
     assert_eq!(
         receipt_of(&ask(&e, w, BAL, 1).unwrap()).hash(),
@@ -280,7 +302,7 @@ fn the_balances_receipt_hash_is_unchanged_when_nothing_moved_after_a_restart_and
     );
     assert_eq!(receipt_of(&ask(&engine(w), w, BAL, 1).unwrap()).hash(), h, "and a new engine");
     // The control: a member corrected to another value moves it.
-    put(w, VALF, "GBP", 11, 2);
+    put(&x, VALF, "GBP", 11, 2);
     catch_up(&e, w);
     assert_ne!(receipt_of(&ask(&e, w, BAL, 1).unwrap()).hash(), h);
 }
@@ -304,7 +326,7 @@ fn a_list_equal_to_the_extent_whose_row_leaves_and_ends_in_an_engine_error_is_no
             let e = engine_with_policy(w, policy);
             assert_eq!(value(&e, w, BAL, 1), 20 + 40 + 60 + 1, "{policy:?} {fail:?}: the list is the extent");
             x.withdraw();
-            make_fail(w, fail);
+            make_fail(&x, fail);
             let fresh = engine_with_policy(w, policy);
             assert_eq!(value(&fresh, w, BAL, 1), 20 + 40 + 1, "{policy:?} {fail:?}: a new engine on the store");
             let again = engine_with_policy(w, policy);

@@ -512,7 +512,12 @@ fn g7_a_filter_that_chooses_other_cells_while_the_chosen_values_do_not_change_an
     catch_up(&e, &w);
     let r2 = receipt_of(&get(&e, &w, FILTBY, &[("k", 1)]).unwrap());
     assert_eq!(r2.value(), r1.value(), "the list is the same: the figure stays");
-    assert_ne!(r2.hash(), r1.hash(), "the receipt follows the changed input's value");
+    // Early cutoff (tests/stale_memo_081.rs a_version_kept_by_early_cutoff_is_still_held; SPEC 8.2: "computed_by asserts that
+    // each input receipt was the latest version of its cell as of the receipt's asof", which stays true of the old receipt as
+    // of its own asof, and rule 2, "Where an input was kept across a change of its own inputs (early cutoff)"): a
+    // recomputation to the same value keeps the stored receipt, whose lineage names the earlier input receipts, so the hash is
+    // the same. Only a change of the figure (the list) makes a new receipt, below.
+    assert_eq!(r2.hash(), r1.hash(), "the same figure keeps its stored receipt (early cutoff)");
     // The list changes (flag of R05 -> 6 passes) while the other inputs' values (net) do not: the figure follows.
     m.put_flag(&w, 5, 6);
     catch_up(&e, &w);

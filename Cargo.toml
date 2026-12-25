@@ -182,3 +182,15 @@ required-features = ["native-test"]
 [[test]]
 name = "kept_lists_guard"
 required-features = ["native-test"]
+
+[[test]]
+name = "kept_memory"
+required-features = ["native-test"]
+
+[[test]]
+name = "kept_across_clear"
+required-features = ["native-test"]
+
+[[test]]
+name = "stale_total"
+required-features = ["native-test"]

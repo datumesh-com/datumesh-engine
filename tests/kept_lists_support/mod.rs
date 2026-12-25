@@ -96,11 +96,13 @@ pub struct Run<'a> {
     pub strict: bool,
     pub seen: Vec<String>,
     pub last: Option<Receipt>,
+    /// Clear the memo after every answer, as datumesh-local does after a question that stored versions.
+    pub clear_after: bool,
 }
 
 impl<'a> Run<'a> {
     pub fn new(w: &'a World, e: &'a Engine, strict: bool) -> Run<'a> {
-        Run { w, e, strict, seen: Vec::new(), last: None }
+        Run { w, e, strict, seen: Vec::new(), last: None, clear_after: false }
     }
 
     /// Asks for `cell` as of `asof`; `want` is the value's text, or "!" for no value / an error.
@@ -131,6 +133,9 @@ impl<'a> Run<'a> {
             }
         };
         self.seen.push(line);
+        if self.clear_after {
+            self.e.clear_memo();
+        }
     }
 
     /// A scenario's answer (`Engine::whatif`).
@@ -375,7 +380,10 @@ pub fn sc_now_and_then(r: &mut Run) {
 }
 
 /// Every scenario over the north slice.
-pub fn scenarios() -> Vec<(&'static str, fn(&mut Run))> {
+/// A scenario over the north slice.
+pub type Scenario = for<'a, 'b> fn(&'a mut Run<'b>);
+
+pub fn scenarios() -> Vec<(&'static str, Scenario)> {
     vec![
         ("new_member", sc_new_member),
         ("corrected_member", sc_corrected_member),

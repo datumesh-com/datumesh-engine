@@ -4,16 +4,8 @@ All notable changes to `datumesh-engine`.
 
 ## Unreleased
 
-**Repaired: a figure kept because its value came out equal could be served for good after its new inputs changed.** With
-`if a then b else c`: `a` changes, `b` and `c` are equal, so the stored version is kept; its lineage check was moved with the
-functions the version was first computed from, and a later change of `c` was not seen, by the version or by any above it. The same
-for a figure two or more levels above one that caught another cell's fault (`otherwise`), once that fault ended. A check is now
-moved only when it names everything the new proof rested on, and a caught fault gives its lineage to what rests on it. Seen with
-functions of different signatures, a question between the two changes, and a process that did not see the first. Datumesh 0.7.1
-has it. **Checks already moved wrongly stay in the store**: they need a store that no longer trusts them.
-
 **The checks of figures proved again are written together**, up to 256 in a transaction, instead of a commit for each, also when the
-question ends in an error (requires datumesh-store 0.8.3). A list that several figures of a question read is proved once in it.
+question ends in an error (requires the next datumesh-store). A list that several figures of a question read is proved once in it.
 
 **What a stopped question kept counts the held figures it had to evaluate again** ([`kept_at_limit`]): a figure whose inputs changed and
 whose value came out the same, or whose check the store no longer trusts, keeps its receipt, and only its check is written. The next
@@ -82,13 +74,13 @@ Speed: many computed cells over one stored list. No answer, receipt or error cha
   was recorded with its own check. In a store without a recording clock that time is the binding's own: a definition
   another host had bound at 09:55, stored here after a figure was worked out at 10:00, looked already seen, and the old
   definition's figure stayed. The names are now judged by the function each resolves to, in the same statement
-  (requires datumesh-store 0.8.3).
+  (requires the next datumesh-store).
 - **Fixed: a held figure was judged by its own publisher's declaration alone** (SPEC 8.5; provisional). When the declaration of a
   figure below it vanished from its publisher's key document, or was rewritten to begin later, that figure was refused and the
   figures over it were still answered from the store, by a new engine too. The publishers of every figure under a licence that is
   not open now count in the lineage: a key document of theirs recorded since has the figures over it walked once. An entry properly
-  closed (9.2) changes nothing for what was issued while it was open. Open licences cost nothing more. Requires datumesh-store
-  0.8.3, which no longer trusts the lineage checks made before.
+  closed (9.2) changes nothing for what was issued while it was open. Open licences cost nothing more. Requires the next
+  datumesh-store, which no longer trusts the lineage checks made before.
 - **Fixed: a version signed ahead was missed two steps up.** A stored computed version is trusted by its lineage check
   while nothing was stored since. A version stored before it whose receipt answers only later (an as-of after its
   recording) moves nothing when its time comes, and a figure two or more computed steps above it kept the old value. No
@@ -103,11 +95,21 @@ Speed: many computed cells over one stored list. No answer, receipt or error cha
   did not reach them.
 - **A request's receipts are stored together**, up to 256 in a transaction, instead of one transaction each, and so are
   its computed versions with their checks, and the checks written for stored versions that have none (requires
-  datumesh-store 0.8.3). The order is as before: every receipt, inputs first, then the versions.
+  the next datumesh-store). The order is as before: every receipt, inputs first, then the versions.
 - **Fixed: a stale total with a reader and a writer at once.** A list read while an older answer was rechecked was used
   by the evaluation that followed, whose born order number was taken after it: a member stored in between was hidden
   from the result's lineage check, and the old value was answered until the list changed again. The order number is now
   taken before a request's first list.
+
+## 0.8.2 (2026-12-25)
+
+**Repaired: a figure kept because its value came out equal could be served for good after its new inputs changed.** With
+`if a then b else c`: `a` changes, `b` and `c` are equal, so the stored version is kept; its lineage check was moved with the
+functions the version was first computed from, and a later change of `c` was not seen, by the version or by any above it. The same
+for a figure two or more levels above one that caught another cell's fault (`otherwise`), once that fault ended. A check is now
+moved only when it names everything the new proof rested on, and a caught fault gives its lineage to what rests on it. Seen with
+functions of different signatures, a question between the two changes, and a process that did not see the first. Datumesh 0.7.1
+has it. **Checks already moved wrongly stay in the store**; datumesh-store 0.8.3, which this version requires, no longer trusts them.
 
 ## 0.8.1 (2026-12-22)
 

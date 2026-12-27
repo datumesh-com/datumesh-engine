@@ -365,14 +365,25 @@ fn the_fuel_of_a_function_that_can_stop_is_that_of_the_whole_list() {
     }
 }
 
+/// The answer of `f` with `fuel` steps, in a world of its own made from `vals`: nothing is kept from another try.
+fn with_fuel(vals: &[i64], f: &str, fuel: u64) -> Result<Answer, EngineError> {
+    let z = world();
+    put_all(&z.w, vals);
+    let e = engine_with(&z.w, |b| b.fuel(fuel));
+    e.get(&cref(&z.w, f, None), None)
+}
+
+fn out_of_fuel(r: &Result<Answer, EngineError>) -> bool {
+    matches!(r, Err(EngineError::BudgetExceeded { .. }) | Err(EngineError::WorkExceeded { .. }))
+}
+
 /// The least fuel at which the question is answered at all.
-fn least_fuel(w: &World, f: &str) -> (u64, Answer) {
+fn least_fuel(vals: &[i64], f: &str) -> (u64, Answer) {
     for fuel in 1..=600 {
-        let e = engine_with(w, |b| b.fuel(fuel));
-        match e.get(&cref(w, f, None), None) {
-            Err(EngineError::BudgetExceeded { .. }) | Err(EngineError::WorkExceeded { .. }) => {}
+        match with_fuel(vals, f, fuel) {
             Ok(a) => return (fuel, a),
-            Err(other) => panic!("fuel {fuel}: {other:?}"),
+            r if out_of_fuel(&r) => {}
+            other => panic!("fuel {fuel}: {other:?}"),
         }
     }
     panic!("not answered with 600 steps");
@@ -380,20 +391,16 @@ fn least_fuel(w: &World, f: &str) -> (u64, Answer) {
 
 #[test]
 fn when_the_fuel_runs_out_in_a_list_that_can_stop_the_answer_is_the_failure_and_not_the_fallback() {
-    let z = world();
-    put_all(&z.w, &[1, 0, 1, 1, 1]);
-    let (cannot, a) = least_fuel(&z.w, CAUGHTP);
+    let vals = [1, 0, 1, 1, 1];
+    let (cannot, a) = least_fuel(&vals, CAUGHTP);
     is_value(&a, "7");
-    let (can, a) = least_fuel(&z.w, CAUGHT);
+    let (can, a) = least_fuel(&vals, CAUGHT);
     is_value(&a, "7");
     assert!(can > cannot, "the rest of the list is paid for: {can} against {cannot}");
     // With what the plain list needs, the list that can stop has not been looked through: no seven.
     for fuel in cannot..can {
-        let e = engine_with(&z.w, |b| b.fuel(fuel));
-        match e.get(&cref(&z.w, CAUGHT, None), None) {
-            Err(EngineError::BudgetExceeded { .. }) | Err(EngineError::WorkExceeded { .. }) => {}
-            other => panic!("fuel {fuel}: {other:?}"),
-        }
+        let r = with_fuel(&vals, CAUGHT, fuel);
+        assert!(out_of_fuel(&r), "fuel {fuel}: {r:?}");
     }
 }
 
@@ -472,7 +479,7 @@ fn reader_of(z: &T, of: &'static str, name: &'static str, tag: &'static str) -> 
     let one = format!("calc.example.net/{name}");
     define(&z.w, &one, tag, &[of], &[("k", &ext(5))], BIND_TX, move |c, i, _| {
         log.push(format!("{tag}:{}", k_of(c).lexical()));
-        Ok(i.read(of, &args(&[("k", k_of(c))]))?)
+        i.read(of, &args(&[("k", k_of(c))]))
     });
     let list = format!("calc.example.net/{name}_list");
     let member = one.clone();
@@ -611,7 +618,7 @@ fn a_function_that_reads_itself_ends_the_question_of_whether_it_can_stop() {
                 }
                 return Ok(num(&(10 / v).to_string()));
             }
-            Ok(i.read(rec, &ka(k - 1))?)
+            i.read(rec, &ka(k - 1))
         });
         // recs: the same with a stop of its own at the bottom, which it can reach by itself.
         let recs = "calc.example.net/recs";
@@ -629,7 +636,7 @@ fn a_function_that_reads_itself_ends_the_question_of_whether_it_can_stop() {
                 }
                 return Ok(num(&v.to_string()));
             }
-            Ok(i.read(recs, &ka(k - 1))?)
+            i.read(recs, &ka(k - 1))
         });
         for (name, of) in [("rec_list", rec), ("recs_list", recs)] {
             let n = format!("calc.example.net/{name}");
@@ -877,4 +884,57 @@ fn a_home_with_a_stop_is_rechecked_as_a_fault_in_both_ways_and_is_no_difference(
     let again = engine(&z.w).recheck(&cells, None).unwrap();
     assert!(again.iter().all(|r| !r.differs()));
     assert!(matches!(again[1].today, Outcome::None(Some(Fault::Stop))));
+}
+
+// ---- a stop another mesh said ---------------------------------------------------------------------------------------------
+
+const ELSE: &str = "calc.example.net/else";
+const ELSE_MID: &str = "calc.example.net/else_mid";
+const ELSE_TOP: &str = "calc.example.net/else_top";
+const ELSE_CATCH: &str = "calc.example.net/else_catch";
+
+/// `else(k)` reads another mesh: it says `said` while `said` is set, and 5 after. Above it: `else_mid`, `else_top` over that, and
+/// `else_catch`, which returns a seven whatever it reads.
+fn else_world(said: Arc<Mutex<Option<datumesh_core::Stopped>>>) -> T {
+    let z = world();
+    define(&z.w, ELSE, "else", &[], &[("k", number_arg())], BIND_TX, move |_, _, _| match &*said.lock().unwrap() {
+        Some(s) => Err(EvalError::StoppedElsewhere(s.clone())),
+        None => Ok(num("5")),
+    });
+    define(&z.w, ELSE_MID, "else_mid", &[ELSE], &[("k", number_arg())], BIND_TX, |c, i, _| {
+        Ok(add(&i.read(ELSE, &args(&[("k", k_of(c))]))?, &num("1")))
+    });
+    define(&z.w, ELSE_TOP, "else_top", &[ELSE_MID], &[("k", number_arg())], BIND_TX, |c, i, _| {
+        Ok(add(&i.read(ELSE_MID, &args(&[("k", k_of(c))]))?, &num("1")))
+    });
+    define(&z.w, ELSE_CATCH, "else_catch", &[ELSE], &[("k", number_arg())], BIND_TX, |c, i, _| {
+        anything(i.read(ELSE, &args(&[("k", k_of(c))])))
+    });
+    z
+}
+
+#[test]
+fn a_stop_another_mesh_said_is_the_stop_here_with_what_it_said_and_is_not_kept() {
+    let book = "books.example.org/closed(k: 2)";
+    for cell in [Some(book), None] {
+        let mut said = datumesh_core::Stopped::new("The books of this period are open").unwrap();
+        if let Some(c) = cell {
+            said = said.with_cell(c).unwrap();
+        }
+        let shared = Arc::new(Mutex::new(Some(said.clone())));
+        let z = else_world(shared.clone());
+        let e = engine(&z.w);
+        for f in [ELSE, ELSE_MID, ELSE_TOP, ELSE_CATCH] {
+            let a = get(&e, &z.w, f, Some(2));
+            let Answer::Stopped(s) = &a else { panic!("{f}: {a:?}") };
+            assert_eq!(s.said.as_ref(), Some(&said), "{f}: what the other mesh said, as it said it");
+            assert_eq!(s.cell, z.w.cell(ELSE, &[("k", num("2"))]), "{f}: the cell here that read it");
+        }
+        // Not kept: the runtime is asked again, and what it then gives is the answer.
+        let before = z.w.calls(ELSE);
+        *shared.lock().unwrap() = None;
+        is_value(&get(&e, &z.w, ELSE, Some(2)), "5");
+        assert!(z.w.calls(ELSE) > before, "asked again");
+        is_value(&get(&e, &z.w, ELSE_TOP, Some(2)), "7");
+    }
 }

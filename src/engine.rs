@@ -46,8 +46,8 @@ pub const DEFAULT_WORK_FACTOR: u64 = 16;
 pub const DEFAULT_MEMO_CAPACITY: usize = 1_000_000;
 /// The members of stored lists kept between requests by default ([`EngineBuilder::kept_lists`]): about 1 kB each.
 const DEFAULT_KEPT_MEMBERS: usize = 250_000;
-/// The bytes of answers and lists kept between requests by default ([`EngineBuilder::kept_bytes`]).
-const DEFAULT_KEPT_BYTES: usize = 256 << 20;
+/// The bytes of answers and lists kept between requests by default ([`EngineBuilder::cache_bytes`]).
+const DEFAULT_CACHE_BYTES: usize = 256 << 20;
 
 /// The answer to "the value of this cell as of A".
 #[non_exhaustive]
@@ -99,7 +99,7 @@ pub struct EngineBuilder {
     pub(crate) work_limit: Option<u64>,
     pub(crate) memo_capacity: usize,
     pub(crate) kept_members: usize,
-    pub(crate) kept_bytes: usize,
+    pub(crate) cache_bytes: usize,
     pub(crate) licence: String,
     pub(crate) summary: Option<Arc<SummaryFn>>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -190,7 +190,7 @@ impl EngineBuilder {
     }
 
     /// How many answers the memo keeps (default 1,000,000), the least recently used dropped first; see also
-    /// [`kept_bytes`](EngineBuilder::kept_bytes). 0
+    /// [`cache_bytes`](EngineBuilder::cache_bytes). 0
     /// turns the memo off: every request then validates through the store.
     pub fn memo_capacity(mut self, entries: usize) -> Self {
         self.memo_capacity = entries;
@@ -213,8 +213,8 @@ impl EngineBuilder {
     /// recently used dropped first, beside the limits in entries. `usize::MAX` sets no bound, 0 keeps nothing. No
     /// answer depends on it: what was dropped is validated from the store or computed again. The parsed receipts the
     /// engine caches take at most a quarter of it more.
-    pub fn kept_bytes(mut self, bytes: usize) -> Self {
-        self.kept_bytes = bytes;
+    pub fn cache_bytes(mut self, bytes: usize) -> Self {
+        self.cache_bytes = bytes;
         self
     }
 
@@ -296,10 +296,14 @@ impl EngineBuilder {
             store_past_reads: self.store_past_reads,
             keep_at_limit: self.keep_at_limit.then_some(self.keep_at_limit_most),
             accepted: RwLock::new(self.accepted),
-            memo: Memo::new(Limits { entries: self.memo_capacity, members: self.kept_members, bytes: self.kept_bytes }),
+            memo: Memo::new(Limits {
+                entries: self.memo_capacity,
+                members: self.kept_members,
+                bytes: self.cache_bytes,
+            }),
             memo_through: AtomicI64::new(MEMO_THROUGH_UNKNOWN),
             descriptors: Cache::new(DESCRIPTOR_CACHE),
-            receipts: Cache::weighed(RECEIPT_CACHE, self.kept_bytes / RECEIPT_SHARE, Parsed::weight),
+            receipts: Cache::weighed(RECEIPT_CACHE, self.cache_bytes / RECEIPT_SHARE, Parsed::weight),
             receipts_parsed: AtomicU64::new(0),
             asof_dependent: Cache::new(DESCRIPTOR_CACHE),
             evaluator: Mutex::new(()),
@@ -381,7 +385,7 @@ const DESCRIPTOR_CACHE: usize = 10_000;
 /// The most cells kept at one stop ([`EngineBuilder::keep_at_limit`]): it bounds how long the refused question is held up.
 const KEPT_AT_A_STOP: usize = 10_000;
 const RECEIPT_CACHE: usize = 100_000;
-/// The parsed receipts cached take at most this part of [`EngineBuilder::kept_bytes`], beside it.
+/// The parsed receipts cached take at most this part of [`EngineBuilder::cache_bytes`], beside it.
 const RECEIPT_SHARE: usize = 4;
 
 /// The seed in a key file: 32 bytes, or 64 lowercase hex digits and an optional newline.
@@ -439,7 +443,7 @@ pub struct MemoStats {
     /// The same as `bytes`.
     pub approx_bytes: usize,
     /// An estimate of the bytes kept between requests: these answers, the lists ([`EngineBuilder::kept_lists`]) and the
-    /// index, each shared thing once. Never above [`EngineBuilder::kept_bytes`] after a request.
+    /// index, each shared thing once. Never above [`EngineBuilder::cache_bytes`] after a request.
     pub bytes: usize,
 }
 
@@ -457,7 +461,7 @@ impl Engine {
             work_limit: None,
             memo_capacity: DEFAULT_MEMO_CAPACITY,
             kept_members: DEFAULT_KEPT_MEMBERS,
-            kept_bytes: DEFAULT_KEPT_BYTES,
+            cache_bytes: DEFAULT_CACHE_BYTES,
             licence: "CC-BY-4.0".into(),
             summary: None,
             clock: Arc::new(SystemClock),

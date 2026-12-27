@@ -201,19 +201,6 @@ pub fn datumesh_engine::Budget::remaining(&self) -> u64
 pub fn datumesh_engine::Budget::used(&self) -> u64
 impl core::fmt::Debug for datumesh_engine::Budget
 pub fn datumesh_engine::Budget::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-#[non_exhaustive] pub struct datumesh_engine::CheckedFigure
-pub datumesh_engine::CheckedFigure::anew: datumesh_engine::Outcome
-pub datumesh_engine::CheckedFigure::cell: datumesh_core::model::Cell
-pub datumesh_engine::CheckedFigure::lowest: core::option::Option<alloc::boxed::Box<datumesh_engine::CheckedFigure>>
-pub datumesh_engine::CheckedFigure::own_asof: bool
-pub datumesh_engine::CheckedFigure::today: datumesh_engine::Outcome
-impl datumesh_engine::CheckedFigure
-pub fn datumesh_engine::CheckedFigure::comparable(&self) -> bool
-pub fn datumesh_engine::CheckedFigure::differs(&self) -> bool
-impl core::clone::Clone for datumesh_engine::CheckedFigure
-pub fn datumesh_engine::CheckedFigure::clone(&self) -> Self
-impl core::fmt::Debug for datumesh_engine::CheckedFigure
-pub fn datumesh_engine::CheckedFigure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct datumesh_engine::Engine
 impl datumesh_engine::Engine
 pub fn datumesh_engine::Engine::builder(alloc::rcs::arc::Arc<(dyn datumesh_store::Store + core::marker::Send + core::marker::Sync)>, impl core::convert::Into<alloc::string::String>) -> datumesh_engine::EngineBuilder
@@ -232,9 +219,9 @@ pub fn datumesh_engine::Engine::resolver_for(&self, &str) -> datumesh_engine::Re
 pub fn datumesh_engine::Engine::set_accepted_licences(&self, alloc::collections::btree::set::BTreeSet<alloc::string::String>)
 pub fn datumesh_engine::Engine::stored_version_added(&self, &str)
 impl datumesh_engine::Engine
-pub fn datumesh_engine::Engine::check_figures(&self, &[datumesh_core::model::Cell], core::option::Option<&str>) -> core::result::Result<alloc::vec::Vec<datumesh_engine::CheckedFigure>, datumesh_engine::EngineError>
-pub fn datumesh_engine::Engine::check_figures_anew_only(&self, &datumesh_core::model::Cell, &str) -> core::result::Result<datumesh_engine::Outcome, datumesh_engine::EngineError>
-pub fn datumesh_engine::Engine::figure_checker(&self, core::option::Option<&str>) -> core::result::Result<datumesh_engine::FigureChecker<'_>, datumesh_engine::EngineError>
+pub fn datumesh_engine::Engine::recheck(&self, &[datumesh_core::model::Cell], core::option::Option<&str>) -> core::result::Result<alloc::vec::Vec<datumesh_engine::Rechecked>, datumesh_engine::EngineError>
+pub fn datumesh_engine::Engine::recheck_recalculated_only(&self, &datumesh_core::model::Cell, &str) -> core::result::Result<datumesh_engine::Outcome, datumesh_engine::EngineError>
+pub fn datumesh_engine::Engine::rechecker(&self, core::option::Option<&str>) -> core::result::Result<datumesh_engine::Rechecker<'_>, datumesh_engine::EngineError>
 impl datumesh_engine::Engine
 pub fn datumesh_engine::Engine::whatif(&self, &datumesh_core::model::CellRef, core::option::Option<&str>, &datumesh_engine::Overrides, core::option::Option<&datumesh_engine::Solve>) -> core::result::Result<datumesh_engine::ScenarioAnswer, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::whatif_many(&self, &[datumesh_core::model::CellRef], core::option::Option<&str>, &datumesh_engine::Overrides) -> core::result::Result<alloc::vec::Vec<core::result::Result<datumesh_engine::ScenarioAnswer, datumesh_engine::EngineError>>, datumesh_engine::EngineError>
@@ -250,12 +237,12 @@ pub struct datumesh_engine::EngineBuilder
 impl datumesh_engine::EngineBuilder
 pub fn datumesh_engine::EngineBuilder::accepted_licences(self, impl core::iter::traits::collect::IntoIterator<Item = alloc::string::String>) -> Self
 pub fn datumesh_engine::EngineBuilder::build(self) -> core::result::Result<datumesh_engine::Engine, datumesh_engine::ConfigError>
+pub fn datumesh_engine::EngineBuilder::cache_bytes(self, usize) -> Self
 pub fn datumesh_engine::EngineBuilder::clock(self, alloc::rcs::arc::Arc<dyn datumesh_engine::Clock>) -> Self
 pub fn datumesh_engine::EngineBuilder::depth_limit(self, usize) -> Self
 pub fn datumesh_engine::EngineBuilder::fuel(self, u64) -> Self
 pub fn datumesh_engine::EngineBuilder::keep_at_limit(self, bool) -> Self
 pub fn datumesh_engine::EngineBuilder::keep_at_limit_most(self, usize) -> Self
-pub fn datumesh_engine::EngineBuilder::kept_bytes(self, usize) -> Self
 pub fn datumesh_engine::EngineBuilder::kept_lists(self, usize) -> Self
 pub fn datumesh_engine::EngineBuilder::licence(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn datumesh_engine::EngineBuilder::manifests(self, datumesh_engine::ManifestPolicy) -> Self
@@ -268,9 +255,6 @@ pub fn datumesh_engine::EngineBuilder::summary(self, impl core::ops::function::F
 pub fn datumesh_engine::EngineBuilder::work_limit(self, u64) -> Self
 impl core::fmt::Debug for datumesh_engine::EngineBuilder
 pub fn datumesh_engine::EngineBuilder::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub struct datumesh_engine::FigureChecker<'e>
-impl datumesh_engine::FigureChecker<'_>
-pub fn datumesh_engine::FigureChecker<'_>::check(&mut self, &datumesh_core::model::Cell) -> core::result::Result<datumesh_engine::CheckedFigure, datumesh_engine::EngineError>
 #[non_exhaustive] pub struct datumesh_engine::FnBinding
 pub datumesh_engine::FnBinding::descriptor: alloc::rcs::arc::Arc<datumesh_core::descriptor::FunctionDescriptor>
 pub datumesh_engine::FnBinding::fn_hash: alloc::string::String
@@ -296,6 +280,17 @@ pub fn datumesh_engine::Input::eq(&self, &Self) -> bool
 impl core::fmt::Debug for datumesh_engine::Input
 pub fn datumesh_engine::Input::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for datumesh_engine::Input
+#[non_exhaustive] pub struct datumesh_engine::ListMissed
+pub datumesh_engine::ListMissed::list: datumesh_core::slice::Slice
+pub datumesh_engine::ListMissed::not_added: alloc::vec::Vec<datumesh_core::model::Cell>
+pub datumesh_engine::ListMissed::not_removed: alloc::vec::Vec<datumesh_core::model::Cell>
+impl core::clone::Clone for datumesh_engine::ListMissed
+pub fn datumesh_engine::ListMissed::clone(&self) -> Self
+impl core::cmp::PartialEq for datumesh_engine::ListMissed
+pub fn datumesh_engine::ListMissed::eq(&self, &Self) -> bool
+impl core::fmt::Debug for datumesh_engine::ListMissed
+pub fn datumesh_engine::ListMissed::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for datumesh_engine::ListMissed
 #[non_exhaustive] pub struct datumesh_engine::Member
 pub datumesh_engine::Member::args: datumesh_core::model::Args
 pub datumesh_engine::Member::input: datumesh_engine::Input
@@ -329,17 +324,6 @@ impl core::fmt::Debug for datumesh_engine::MemoStats
 pub fn datumesh_engine::MemoStats::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for datumesh_engine::MemoStats
 impl core::marker::StructuralPartialEq for datumesh_engine::MemoStats
-#[non_exhaustive] pub struct datumesh_engine::NotReached
-pub datumesh_engine::NotReached::list: datumesh_core::slice::Slice
-pub datumesh_engine::NotReached::not_added: alloc::vec::Vec<datumesh_core::model::Cell>
-pub datumesh_engine::NotReached::not_removed: alloc::vec::Vec<datumesh_core::model::Cell>
-impl core::clone::Clone for datumesh_engine::NotReached
-pub fn datumesh_engine::NotReached::clone(&self) -> Self
-impl core::cmp::PartialEq for datumesh_engine::NotReached
-pub fn datumesh_engine::NotReached::eq(&self, &Self) -> bool
-impl core::fmt::Debug for datumesh_engine::NotReached
-pub fn datumesh_engine::NotReached::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for datumesh_engine::NotReached
 pub struct datumesh_engine::Overrides
 impl datumesh_engine::Overrides
 pub fn datumesh_engine::Overrides::is_empty(&self) -> bool
@@ -373,10 +357,26 @@ pub fn datumesh_engine::ReceiptTerms::eq(&self, &Self) -> bool
 impl core::fmt::Debug for datumesh_engine::ReceiptTerms
 pub fn datumesh_engine::ReceiptTerms::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for datumesh_engine::ReceiptTerms
+#[non_exhaustive] pub struct datumesh_engine::Rechecked
+pub datumesh_engine::Rechecked::cell: datumesh_core::model::Cell
+pub datumesh_engine::Rechecked::own_asof: bool
+pub datumesh_engine::Rechecked::recalculated: datumesh_engine::Outcome
+pub datumesh_engine::Rechecked::starts_at: core::option::Option<alloc::boxed::Box<datumesh_engine::Rechecked>>
+pub datumesh_engine::Rechecked::today: datumesh_engine::Outcome
+impl datumesh_engine::Rechecked
+pub fn datumesh_engine::Rechecked::comparable(&self) -> bool
+pub fn datumesh_engine::Rechecked::differs(&self) -> bool
+impl core::clone::Clone for datumesh_engine::Rechecked
+pub fn datumesh_engine::Rechecked::clone(&self) -> Self
+impl core::fmt::Debug for datumesh_engine::Rechecked
+pub fn datumesh_engine::Rechecked::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct datumesh_engine::Rechecker<'e>
+impl datumesh_engine::Rechecker<'_>
+pub fn datumesh_engine::Rechecker<'_>::check(&mut self, &datumesh_core::model::Cell) -> core::result::Result<datumesh_engine::Rechecked, datumesh_engine::EngineError>
 #[non_exhaustive] pub struct datumesh_engine::ScenarioAnswer
 pub datumesh_engine::ScenarioAnswer::asof: alloc::string::String
 pub datumesh_engine::ScenarioAnswer::cell: datumesh_core::model::Cell
-pub datumesh_engine::ScenarioAnswer::not_reached: alloc::vec::Vec<datumesh_engine::NotReached>
+pub datumesh_engine::ScenarioAnswer::lists_missed: alloc::vec::Vec<datumesh_engine::ListMissed>
 pub datumesh_engine::ScenarioAnswer::overrides: alloc::vec::Vec<datumesh_engine::ScenarioOverride>
 pub datumesh_engine::ScenarioAnswer::solved: core::option::Option<(datumesh_core::model::Cell, datumesh_core::model::Scalar)>
 pub datumesh_engine::ScenarioAnswer::ty: datumesh_core::model::Type

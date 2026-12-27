@@ -1,4 +1,4 @@
-//! Whether held figures are right: [`Engine::check_figures`]. Provisional.
+//! Whether held figures are right: [`Engine::recheck`]. Provisional.
 //!
 //! Every other way to an answer trusts something this engine wrote: an answer in memory, a held computed version, its
 //! lineage check. A fault in one of them is not seen by the others. Here a figure is worked out from the recorded cells and
@@ -16,7 +16,7 @@ use crate::eval::{Ans, Done, Req, Use};
 use crate::runtime::Budget;
 use crate::whatif::Scope;
 
-/// What one of the two ways gives for a figure ([`CheckedFigure`]). Provisional.
+/// What one of the two ways gives for a figure ([`Rechecked`]). Provisional.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum Outcome {
@@ -38,32 +38,32 @@ impl Outcome {
     }
 }
 
-/// A figure answered twice as of one instant ([`Engine::check_figures`]). Provisional.
+/// A figure answered twice as of one instant ([`Engine::recheck`]). Provisional.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
-pub struct CheckedFigure {
+pub struct Rechecked {
     /// The figure.
     pub cell: Cell,
     /// What a new process would answer: held versions and their checks are used, and nothing is written.
     pub today: Outcome,
     /// What the recorded cells and the definitions give, with nothing held read at any depth.
-    pub anew: Outcome,
-    /// When the two differ: the lowest figure below it for which they differ and none below which differs, which is
-    /// where the fault is. `None` when that is the figure itself.
-    pub lowest: Option<Box<CheckedFigure>>,
+    pub recalculated: Outcome,
+    /// When the two differ: where the difference starts, the lowest figure below it for which they differ and none
+    /// below which differs, which is where the fault is. `None` when that is the figure itself.
+    pub starts_at: Option<Box<Rechecked>>,
     /// Whether its function reads the as-of itself: the held version is of its own as-of, and no other answer rests on it.
     pub own_asof: bool,
 }
 
-impl CheckedFigure {
+impl Rechecked {
     /// Whether the two answers differ. A refusal on either side is not a difference: nothing was compared.
     pub fn differs(&self) -> bool {
-        self.comparable() && !self.today.same(&self.anew)
+        self.comparable() && !self.today.same(&self.recalculated)
     }
 
     /// Whether both ways gave an answer.
     pub fn comparable(&self) -> bool {
-        !matches!(self.today, Outcome::Refused(_)) && !matches!(self.anew, Outcome::Refused(_))
+        !matches!(self.today, Outcome::Refused(_)) && !matches!(self.recalculated, Outcome::Refused(_))
     }
 }
 
@@ -72,15 +72,15 @@ const TRIES: usize = 10;
 /// The cells answered in the two ways at which what they hold is dropped: a check of a large home holds no more than this.
 const HELD: usize = 100_000;
 
-/// Checks held figures one after the other as of one instant ([`Engine::figure_checker`]). Provisional.
+/// Checks held figures one after the other as of one instant ([`Engine::rechecker`]). Provisional.
 ///
 /// Each of the two ways keeps what it has answered for the next figures, so a chain is worked out once, whatever the order
 /// its links are asked in.
-pub struct FigureChecker<'e> {
+pub struct Rechecker<'e> {
     eng: &'e Engine,
     asof: String,
     today: Req<'e>,
-    anew: Req<'e>,
+    recalculated: Req<'e>,
 }
 
 impl Engine {
@@ -96,45 +96,45 @@ impl Engine {
     /// documents. A scenario without an override is not this: its cells depend on no override and answer from what is held.
     ///
     /// The outer error is of the asof or of the store. Provisional.
-    pub fn check_figures(&self, cells: &[Cell], asof: Option<&str>) -> Result<Vec<CheckedFigure>, EngineError> {
-        let mut checker = self.figure_checker(asof)?;
+    pub fn recheck(&self, cells: &[Cell], asof: Option<&str>) -> Result<Vec<Rechecked>, EngineError> {
+        let mut checker = self.rechecker(asof)?;
         cells.iter().map(|c| checker.check(c)).collect()
     }
 
-    /// The check of [`check_figures`](Engine::check_figures), one figure at a time, as of `asof` (else now). Provisional.
-    pub fn figure_checker(&self, asof: Option<&str>) -> Result<FigureChecker<'_>, EngineError> {
+    /// The check of [`recheck`](Engine::recheck), one figure at a time, as of `asof` (else now). Provisional.
+    pub fn rechecker(&self, asof: Option<&str>) -> Result<Rechecker<'_>, EngineError> {
         let now = self.clock.now();
         let a = asof.unwrap_or(&now).to_string();
         lexical::check_instant(&a, "$.asof").map_err(EngineError::Invalid)?;
         self.barrier()?;
-        let scope = Arc::new(Scope { anew: true, ..Scope::default() });
+        let scope = Arc::new(Scope { recalculated: true, ..Scope::default() });
         let budget = Budget::with_work(self.fuel, self.work_limit);
-        Ok(FigureChecker {
+        Ok(Rechecker {
             eng: self,
             today: Req::new(self, &a, &now).with_current(asof.is_none()).apart(),
-            anew: Req::scoped(self, &a, &now, scope, &budget).apart(),
+            recalculated: Req::scoped(self, &a, &now, scope, &budget).apart(),
             asof: a,
         })
     }
 
-    /// The second way of [`check_figures`](Engine::check_figures) alone, so that a test can count what it reads.
+    /// The second way of [`recheck`](Engine::recheck) alone, so that a test can count what it reads.
     #[cfg(feature = "native-test")]
-    pub fn check_figures_anew_only(&self, cell: &Cell, asof: &str) -> Result<Outcome, EngineError> {
-        let scope = Arc::new(Scope { anew: true, ..Scope::default() });
+    pub fn recheck_recalculated_only(&self, cell: &Cell, asof: &str) -> Result<Outcome, EngineError> {
+        let scope = Arc::new(Scope { recalculated: true, ..Scope::default() });
         let budget = Budget::with_work(self.fuel, self.work_limit);
         let Some(desc) = self.descriptor_of(&cell.fn_hash)? else { return Ok(Outcome::None(None)) };
         outcome(&mut Req::scoped(self, asof, asof, scope, &budget).apart(), cell, &desc)
     }
 }
 
-impl FigureChecker<'_> {
-    /// `cell` answered twice (see [`Engine::check_figures`]). The error is of the store.
-    pub fn check(&mut self, cell: &Cell) -> Result<CheckedFigure, EngineError> {
-        let alike = |both: Outcome| CheckedFigure {
+impl Rechecker<'_> {
+    /// `cell` answered twice (see [`Engine::recheck`]). The error is of the store.
+    pub fn check(&mut self, cell: &Cell) -> Result<Rechecked, EngineError> {
+        let alike = |both: Outcome| Rechecked {
             cell: cell.clone(),
             today: both.clone(),
-            anew: both,
-            lowest: None,
+            recalculated: both,
+            starts_at: None,
             own_asof: false,
         };
         let Some(desc) = self.eng.descriptor_of(&cell.fn_hash)? else { return Ok(alike(Outcome::None(None))) };
@@ -142,41 +142,43 @@ impl FigureChecker<'_> {
         if let Err(e) = valid {
             return Ok(alike(Outcome::Refused(e)));
         }
-        if self.today.answered() + self.anew.answered() > HELD {
+        if self.today.answered() + self.recalculated.answered() > HELD {
             self.today.forget_answers();
-            self.anew.forget_answers();
+            self.recalculated.forget_answers();
         }
         let mut c = self.both(cell, &desc)?;
         if c.differs() {
-            c.lowest = self.lowest(cell)?.map(Box::new);
+            c.starts_at = self.lowest(cell)?.map(Box::new);
         }
         Ok(c)
     }
 
-    fn both(&mut self, cell: &Cell, desc: &Arc<FunctionDescriptor>) -> Result<CheckedFigure, EngineError> {
+    fn both(&mut self, cell: &Cell, desc: &Arc<FunctionDescriptor>) -> Result<Rechecked, EngineError> {
         let today = outcome(&mut self.today, cell, desc)?;
-        let mut before = self.anew.answered();
+        let mut before = self.recalculated.answered();
         // Worked out in one go it may need more than one question may take, though it was made in several: asked again it
         // goes on from what it finished, as those did.
-        let mut anew = outcome(&mut self.anew, cell, desc)?;
+        let mut recalculated = outcome(&mut self.recalculated, cell, desc)?;
         for _ in 1..TRIES {
-            let over =
-                matches!(anew, Outcome::Refused(EngineError::BudgetExceeded { .. } | EngineError::WorkExceeded { .. }));
-            let finished = self.anew.answered();
+            let over = matches!(
+                recalculated,
+                Outcome::Refused(EngineError::BudgetExceeded { .. } | EngineError::WorkExceeded { .. })
+            );
+            let finished = self.recalculated.answered();
             if !over || finished == before {
                 break;
             }
             before = finished;
-            anew = outcome(&mut self.anew, cell, desc)?;
+            recalculated = outcome(&mut self.recalculated, cell, desc)?;
         }
         let own_asof = self.eng.asof_dependent(&cell.fn_hash, desc);
-        Ok(CheckedFigure { cell: cell.clone(), today, anew, lowest: None, own_asof })
+        Ok(Rechecked { cell: cell.clone(), today, recalculated, starts_at: None, own_asof })
     }
 
     /// Below `cell`, which differs: from what it read when it was worked out anew, down through one input that differs
     /// each time, to one below which none does. `None` when none of its own inputs differs.
-    fn lowest(&mut self, cell: &Cell) -> Result<Option<CheckedFigure>, EngineError> {
-        let mut found: Option<CheckedFigure> = None;
+    fn lowest(&mut self, cell: &Cell) -> Result<Option<Rechecked>, EngineError> {
+        let mut found: Option<Rechecked> = None;
         let mut seen: HashSet<String> = HashSet::from([cell.id()]);
         let mut at = cell.id();
         loop {
@@ -202,7 +204,7 @@ impl FigureChecker<'_> {
     fn computed_below(&self, id: &str) -> Vec<Cell> {
         let of = |a: &Arc<Ans>| a.cell.clone();
         let mut out = Vec::new();
-        let (inputs, faulted) = match self.anew.done_at(&self.asof, id) {
+        let (inputs, faulted) = match self.recalculated.done_at(&self.asof, id) {
             Some(Done::Value(a)) => (&a.inputs, a.caught.as_slice()),
             Some(Done::Fault(f)) => (&f.inputs, f.faulted.as_slice()),
             _ => return out,
@@ -215,7 +217,7 @@ impl FigureChecker<'_> {
                 Use::Slice(_) => {}
             }
         }
-        out.extend(faulted.iter().filter_map(|id| match self.anew.done_at(&self.asof, id) {
+        out.extend(faulted.iter().filter_map(|id| match self.recalculated.done_at(&self.asof, id) {
             Some(Done::Fault(f)) => Some(f.cell.clone()),
             _ => None,
         }));

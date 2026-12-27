@@ -123,7 +123,7 @@ impl Entry {
 }
 
 /// The most kept: see [`EngineBuilder::memo_capacity`](crate::EngineBuilder::memo_capacity), `kept_lists` and
-/// `kept_bytes`.
+/// `cache_bytes`.
 pub(crate) struct Limits {
     /// Answers; 0 turns the memo off.
     pub(crate) entries: usize,

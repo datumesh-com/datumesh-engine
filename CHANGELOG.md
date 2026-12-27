@@ -20,15 +20,15 @@ and asks for its own cells.
 **The memory of opened receipts keeps what is in use**: it goes in two halves in place of emptying itself when full. New, provisional:
 `Inputs::receipt_terms(hash)`, the licence and signer's host of a receipt that a read gave, for a runtime that judges its inputs by them.
 
-**A what-if says which lists it does not reach** (provisional): `ScenarioAnswer::not_reached`, a `NotReached` for each list of a stored
+**A what-if says which lists it does not reach** (provisional): `ScenarioAnswer::lists_missed`, a `ListMissed` for each list of a stored
 function that the figure read and no override names, though a cell the scenario adds or gives a value belongs to it (`not_added`), or
 one it takes out of another list still stands in it (`not_removed`). A slice override changes the one slice it names (SPEC 5.9); a sum
 over a range of it came out without the added cell and without a word. No value changes.
 
-**Whether held figures are right** (provisional): `Engine::check_figures(cells, asof)` answers each cell twice as of one instant, as a new
-process would answer it today and worked out anew from the recorded cells and the definitions, and names the lowest figure where the
-two differ. The second way reads nothing the engine wrote. Nothing is written. `figure_checker` does the same one figure at a
-time. New: `CheckedFigure`, `FigureChecker`, `Outcome`.
+**Whether held figures are right** (provisional): `Engine::recheck(cells, asof)` answers each cell twice as of one instant, as a new
+process would answer it today and recalculated from the recorded cells and the definitions, and names where the difference starts (`starts_at`), the lowest figure where the
+two differ. The second way reads nothing the engine wrote. Nothing is written. `rechecker` does the same one figure at a
+time. New: `Rechecked` (its members `today`, `recalculated`, `starts_at`), `Rechecker`, `Outcome`.
 
 **A slice of a computed function at given cells** (provisional, the class layer; SPEC 15.13): `Inputs::read_slice_at(fn_name,
 pattern, cells)` reads the cells the runtime names in place of the function's extent. The entry is a slice's as any other; the
@@ -65,7 +65,7 @@ Speed: many computed cells over one stored list. No answer, receipt or error cha
 - **A list's licences are found once** and kept with it, instead of from every member's receipt several times for each
   cell. What they allow is judged by each request.
 - **What is kept has a limit in bytes.** A long process asked thousands of different questions kept growing: the memo's
-  limit was a million answers, and an answer over a list holds the list. `EngineBuilder::kept_bytes(bytes)` (default
+  limit was a million answers, and an answer over a list holds the list. `EngineBuilder::cache_bytes(bytes)` (default
   256 MB, `usize::MAX` for none) limits the answers, the lists and the index together, by an estimate that counts each
   shared thing once (`MemoStats::bytes`; `approx_bytes` is the same number). The least recently used go first; the
   memo's limit in entries now drops them so too, instead of starting afresh. Two answers that read the same list over a

@@ -272,7 +272,7 @@ name = "checks_moved_together"
 required-features = ["native-test"]
 
 [[test]]
-name = "check_figures"
+name = "recheck"
 required-features = ["native-test"]
 
 [[test]]
@@ -280,7 +280,7 @@ name = "random_otherwise"
 required-features = ["native-test"]
 
 [[test]]
-name = "whatif_not_reached"
+name = "whatif_lists_missed"
 required-features = ["native-test"]
 
 [[test]]
@@ -289,6 +289,10 @@ required-features = ["native-test"]
 
 [[test]]
 name = "receipts_parsed_once"
+required-features = ["native-test"]
+
+[[test]]
+name = "checks_after_an_error"
 required-features = ["native-test"]
 
 [[test]]

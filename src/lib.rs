@@ -228,7 +228,7 @@
 //! by whomever, and only as of the asof it was read at or later. Names, licences accepted, declarations and a
 //! scenario's overrides are judged by each request.
 //!
-//! What is kept has a limit in bytes, by the engine's estimate ([`EngineBuilder::kept_bytes`], 256 MB by default,
+//! What is kept has a limit in bytes, by the engine's estimate ([`EngineBuilder::cache_bytes`], 256 MB by default,
 //! answers and lists together): past it what was used least recently goes ([`MemoStats::bytes`]).
 //!
 //! Since 0.8.1 three guards keep a stale memo from reaching the store (the stale read of
@@ -356,7 +356,6 @@
 mod acceptance;
 mod cache;
 mod check;
-mod check_figures;
 mod clock;
 mod engine;
 mod error;
@@ -364,6 +363,7 @@ mod eval;
 mod memo;
 #[cfg(feature = "native-test")]
 pub mod native_test;
+mod recheck;
 mod runtime;
 mod sign;
 mod size;
@@ -372,15 +372,15 @@ mod unstored;
 mod whatif;
 
 pub use acceptance::LOCAL_DERIVATION_LICENCE;
-pub use check_figures::{CheckedFigure, FigureChecker, Outcome};
 pub use clock::{Clock, SystemClock};
 pub use engine::{
     Answer, Engine, EngineBuilder, ManifestPolicy, MemoStats, ReceiptResolver, SummaryFn, DEFAULT_DEPTH_LIMIT,
     DEFAULT_FUEL, DEFAULT_MEMO_CAPACITY, DEFAULT_WORK_FACTOR,
 };
 pub use error::{ConfigError, EngineError, EvalError, StoreError};
+pub use recheck::{Outcome, Rechecked, Rechecker};
 pub use runtime::{
     also_computed, Budget, FnBinding, Input, Inputs, Member, Pattern, ReceiptTerms, Runtime, SlicePattern,
 };
 pub use unstored::{keep_unstored, kept_at_limit, Unstored};
-pub use whatif::{NotReached, Overrides, ScenarioAnswer, ScenarioOverride, Solve};
+pub use whatif::{ListMissed, Overrides, ScenarioAnswer, ScenarioOverride, Solve};

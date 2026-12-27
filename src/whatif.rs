@@ -265,8 +265,9 @@ impl Engine {
     ///
     /// Errors: [`EngineError::Override`] for overrides that are not valid (or more than 64),
     /// [`EngineError::NotCovered`] when the cell has no value (a fault in scope included),
-    /// [`EngineError::Stopped`] when it stopped, or a solve's `target` did under a value tried, and
-    /// [`EngineError::WhatifNoSolution`] for a solve without a solution or out of fuel. The
+    /// [`EngineError::Stopped`] when it stopped, and
+    /// [`EngineError::WhatifNoSolution`] for a solve without a solution (its `target` stopped under a value tried
+    /// included) or out of fuel. The
     /// usual request errors (asof, arguments, unlicensed, budget) are those of `get`.
     pub fn whatif(
         &self,
@@ -602,7 +603,12 @@ impl Engine {
             };
             let f = |x: f64| -> Result<f64, EngineError> {
                 let (_, sc) = trial(x)?;
-                let (v, lists) = self.scope_value(&solve_target, &solve_desc, asof, now, &sc, budget)?;
+                let found = self.scope_value(&solve_target, &solve_desc, asof, now, &sc, budget);
+                // A value under which the target stops is no solution (5.9).
+                let (v, lists) = found.map_err(|e| match e {
+                    EngineError::Stopped(_) => EngineError::WhatifNoSolution,
+                    e => e,
+                })?;
                 lists_missed.replace(lists);
                 Ok(num(&v) - eq)
             };

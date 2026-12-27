@@ -2994,8 +2994,10 @@ impl<'e> Req<'e> {
                 // fault a read returned (caught or not) is a cell's: memoised as its own.
                 let facts = self.facts(&read, names);
                 let latest = facts.latest.clone().max(fault_known).max(compared);
-                let memo = !unmemo && !at_read;
-                let latest = (!(declared || asof_read)).then_some(latest);
+                // What another mesh said rests on nothing kept here: it holds for this instant only, and is asked again.
+                let elsewhere = matches!(&why, Why::Stop(s) if s.said.is_some());
+                let memo = !unmemo && !at_read && !elsewhere;
+                let latest = (!(declared || asof_read || elsewhere)).then_some(latest);
                 let fa = self.fault_answer(f, facts, &fault_deps, why, latest.as_deref(), memo)?;
                 return Ok(Step::Done(Done::Fault(fa)));
             }

@@ -229,7 +229,8 @@ required-features = ["native-test"]
 
 # CI on this branch only, never in a release: the store with put_computed_many and migration 23.
 [patch.crates-io]
-datumesh-store = { git = "https://github.com/datumesh-com/datumesh-store", rev = "c42de1f5ab5158557b1c9fbcab0913ad89e66ed8" }
+datumesh-core = { git = "https://github.com/datumesh-com/datumesh-core", rev = "remote:" }
+datumesh-store = { git = "https://github.com/datumesh-com/datumesh-store", rev = "3fbedb1f87f1d0b3965017239cffeec93a58d73d" }
 
 [[test]]
 name = "withdrawn_declaration_closed"

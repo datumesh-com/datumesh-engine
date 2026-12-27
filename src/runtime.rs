@@ -30,7 +30,8 @@ pub trait Runtime: Send + Sync {
     fn lang(&self) -> &str;
 
     /// The value of `cell`, whose type must be the descriptor's declared return type; or
-    /// [`EvalError::Fault`]: the cell has no value (SPEC 15.12).
+    /// [`EvalError::Fault`]: the cell has no value (SPEC 15.12); or [`EvalError::Stopped`]: its function
+    /// says that there is none, and why.
     fn evaluate(
         &self,
         descriptor: &FunctionDescriptor,
@@ -50,6 +51,32 @@ pub trait Runtime: Send + Sync {
     fn asof_dependent(&self, descriptor: &FunctionDescriptor) -> bool {
         let _ = descriptor;
         false
+    }
+
+    /// What of the function's body decides whether it **can stop** (SPEC 15.12), derived from the descriptor alone.
+    /// The engine asks it when a member of a slice of a computed function has no value: when the function of the slice
+    /// can stop, the members after it are evaluated too, so that no fault hides a stop. A runtime that wraps another
+    /// passes this on. Provided: no `stop` and no pin. Provisional.
+    fn stopping(&self, descriptor: &FunctionDescriptor) -> Stopping {
+        let _ = descriptor;
+        Stopping::default()
+    }
+}
+
+/// What a function's body says of stopping ([`Runtime::stopping`]). Provisional.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stopping {
+    /// Whether the body itself has a `stop`.
+    pub own: bool,
+    /// The function hashes it reads by pin. What it reads by name is in the descriptor's `inputs`.
+    pub pinned: Vec<String>,
+}
+
+impl Stopping {
+    /// Whether the body has a `stop`, and the function hashes it reads by pin. Provisional.
+    pub fn new(own: bool, pinned: Vec<String>) -> Stopping {
+        Stopping { own, pinned }
     }
 }
 
@@ -160,7 +187,8 @@ pub struct ReceiptTerms {
 /// [`EvalError::InputNotCovered`] (an input with no value: neither has the cell, whatever the
 /// runtime returns next), [`EvalError::BudgetExceeded`] and the engine's failures. A
 /// [`EvalError::Fault`] it may catch where its language allows (SPEC 15.12: `otherwise`
-/// catches `E_FORMULA_EMPTY` and `E_FORMULA_ABSENT`).
+/// catches `E_FORMULA_EMPTY` and `E_FORMULA_ABSENT`); `E_FORMULA_STOP` (a cell read has stopped, provisional)
+/// stands whatever the runtime returns next.
 pub trait Inputs {
     /// The value of the cell of function `fn_name` (fully qualified, `<namespace>/<name>`)
     /// with arguments `args`, as of the evaluation's asof: [`read_cell`](Inputs::read_cell)'s

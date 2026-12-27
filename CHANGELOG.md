@@ -4,6 +4,15 @@ All notable changes to `datumesh-engine`.
 
 ## Unreleased
 
+**A formula can stop** (provisional; SPEC 15.12): a runtime returns `EvalError::Stopped(text)`, and the cell and every cell that
+reads it have no value, with that text: `Answer::Stopped(Stopped { cell, text, said })`, `cell` the one whose own formula stopped, and
+`EngineError::Stopped` in a scenario. Nothing catches it, whatever a runtime returns after such a read. A stop is memoised as a fault,
+and never stored. A slice with a member that stopped is that stop, the first in key order. Where the slice's function can stop, an
+ordinary member without a value no longer ends the read: the members after it are evaluated and charged, and all of them count for
+the time of what `otherwise` puts in its place. The new provided method `Runtime::stopping` (`Stopping`) says what of a body
+decides it; a runtime that wraps another passes it on. A slice of any other function is read as before. Requires the next
+datumesh-core and datumesh-store.
+
 **The checks of figures proved again are written together**, up to 256 in a transaction, instead of a commit for each, also when the
 question ends in an error (requires the next datumesh-store). So are the checks of figures whose old check the
 store no longer trusts: a figure over the limit, built in parts, gets through after an update by being asked again. A list that several figures of a question read is proved once in it.

@@ -645,7 +645,9 @@ impl State {
         let Some(n) = self.nodes.get_mut(&id) else { return };
         let held = match e {
             Entry::Value(a) => n.live.iter().any(|x| x.hash == a.hash && x.lo == a.lo && x.hi == a.hi),
-            Entry::Fault(f) => n.faults.iter().any(|x| x.fault == f.fault && x.lo == f.lo && x.hi == f.hi),
+            Entry::Fault(f) => {
+                n.faults.iter().any(|x| x.fault == f.fault && x.stop == f.stop && x.lo == f.lo && x.hi == f.hi)
+            }
         };
         if held {
             self.touch(&id);

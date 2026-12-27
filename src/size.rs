@@ -6,6 +6,7 @@ use std::sync::{Arc, Weak};
 
 use datumesh_core::{Arg, Args, Cell, Scalar};
 
+use crate::error::Stopped;
 use crate::eval::{Ans, FaultAns, Lin, Names, SliceRead, Use};
 
 /// What the allocator adds to a block, about.
@@ -130,6 +131,10 @@ impl Obj {
                         + inputs(&f.inputs)
                         + f.faulted.iter().map(|c| text(c.len()) + std::mem::size_of::<String>()).sum::<usize>()
                         + lineage(f.lin.as_ref())
+                        // Shared by the cells above the one that stopped, and counted for each.
+                        + f.stop.as_ref().map_or(0, |s| {
+                            BLOCK + 16 + std::mem::size_of::<Stopped>() + cell(&s.cell) + text(s.text.len())
+                        })
                 }
                 Obj::List(l) => l.own_bytes(),
                 Obj::Names(n) => std::mem::size_of::<Names>() + names(n),

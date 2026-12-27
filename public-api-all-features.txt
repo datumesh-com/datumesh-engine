@@ -15,12 +15,14 @@ impl datumesh_engine::Runtime for datumesh_engine::native_test::NativeTest
 pub fn datumesh_engine::native_test::NativeTest::asof_dependent(&self, &datumesh_core::descriptor::FunctionDescriptor) -> bool
 pub fn datumesh_engine::native_test::NativeTest::evaluate(&self, &datumesh_core::descriptor::FunctionDescriptor, &datumesh_core::model::Cell, &mut dyn datumesh_engine::Inputs, &mut datumesh_engine::Budget) -> core::result::Result<datumesh_core::model::Scalar, datumesh_engine::EvalError>
 pub fn datumesh_engine::native_test::NativeTest::lang(&self) -> &str
+pub fn datumesh_engine::native_test::NativeTest::stopping(&self, &datumesh_core::descriptor::FunctionDescriptor) -> datumesh_engine::Stopping
 pub const datumesh_engine::native_test::LANG: &str
 pub type datumesh_engine::native_test::NativeFn = (dyn core::ops::function::Fn(&datumesh_core::model::Cell, &mut dyn datumesh_engine::Inputs, &mut datumesh_engine::Budget) -> core::result::Result<datumesh_core::model::Scalar, datumesh_engine::EvalError> + core::marker::Send + core::marker::Sync)
 #[non_exhaustive] pub enum datumesh_engine::Answer
 pub datumesh_engine::Answer::NotCovered
 pub datumesh_engine::Answer::NotCovered::fault: core::option::Option<datumesh_core::envelope::Fault>
 pub datumesh_engine::Answer::Receipt(alloc::vec::Vec<u8>)
+pub datumesh_engine::Answer::Stopped(datumesh_engine::Stopped)
 pub datumesh_engine::Answer::Withdrawn
 pub datumesh_engine::Answer::Withdrawn::reason: alloc::string::String
 pub datumesh_engine::Answer::Withdrawn::receipt: alloc::vec::Vec<u8>
@@ -82,6 +84,7 @@ pub datumesh_engine::EngineError::Runtime
 pub datumesh_engine::EngineError::Runtime::cell_id: alloc::string::String
 pub datumesh_engine::EngineError::Runtime::message: alloc::string::String
 pub datumesh_engine::EngineError::Sign(datumesh_core::error::Error)
+pub datumesh_engine::EngineError::Stopped(alloc::boxed::Box<datumesh_engine::Stopped>)
 pub datumesh_engine::EngineError::Store(datumesh_engine::StoreError)
 pub datumesh_engine::EngineError::UndeclaredInput
 pub datumesh_engine::EngineError::UndeclaredInput::fn_name: alloc::string::String
@@ -121,6 +124,8 @@ pub datumesh_engine::EvalError::NameUnresolved::fn_name: alloc::string::String
 pub datumesh_engine::EvalError::NoRuntime
 pub datumesh_engine::EvalError::NoRuntime::lang: alloc::string::String
 pub datumesh_engine::EvalError::Runtime(alloc::string::String)
+pub datumesh_engine::EvalError::Stopped(alloc::string::String)
+pub datumesh_engine::EvalError::StoppedElsewhere(datumesh_core::envelope::Stopped)
 pub datumesh_engine::EvalError::Store(datumesh_engine::StoreError)
 pub datumesh_engine::EvalError::Suspended
 pub datumesh_engine::EvalError::UndeclaredInput
@@ -395,6 +400,33 @@ impl core::clone::Clone for datumesh_engine::Solve
 pub fn datumesh_engine::Solve::clone(&self) -> Self
 impl core::fmt::Debug for datumesh_engine::Solve
 pub fn datumesh_engine::Solve::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub struct datumesh_engine::Stopped
+pub datumesh_engine::Stopped::cell: datumesh_core::model::Cell
+pub datumesh_engine::Stopped::said: core::option::Option<datumesh_core::envelope::Stopped>
+pub datumesh_engine::Stopped::text: alloc::string::String
+impl core::clone::Clone for datumesh_engine::Stopped
+pub fn datumesh_engine::Stopped::clone(&self) -> Self
+impl core::cmp::Eq for datumesh_engine::Stopped
+impl core::cmp::PartialEq for datumesh_engine::Stopped
+pub fn datumesh_engine::Stopped::eq(&self, &Self) -> bool
+impl core::fmt::Debug for datumesh_engine::Stopped
+pub fn datumesh_engine::Stopped::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for datumesh_engine::Stopped
+#[non_exhaustive] pub struct datumesh_engine::Stopping
+pub datumesh_engine::Stopping::own: bool
+pub datumesh_engine::Stopping::pinned: alloc::vec::Vec<alloc::string::String>
+impl datumesh_engine::Stopping
+pub fn datumesh_engine::Stopping::new(bool, alloc::vec::Vec<alloc::string::String>) -> datumesh_engine::Stopping
+impl core::clone::Clone for datumesh_engine::Stopping
+pub fn datumesh_engine::Stopping::clone(&self) -> Self
+impl core::cmp::Eq for datumesh_engine::Stopping
+impl core::cmp::PartialEq for datumesh_engine::Stopping
+pub fn datumesh_engine::Stopping::eq(&self, &Self) -> bool
+impl core::default::Default for datumesh_engine::Stopping
+pub fn datumesh_engine::Stopping::default() -> Self
+impl core::fmt::Debug for datumesh_engine::Stopping
+pub fn datumesh_engine::Stopping::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for datumesh_engine::Stopping
 pub struct datumesh_engine::StoreError
 impl datumesh_engine::StoreError
 pub fn datumesh_engine::StoreError::is_conflict(&self) -> bool
@@ -462,10 +494,12 @@ pub trait datumesh_engine::Runtime: core::marker::Send + core::marker::Sync
 pub fn datumesh_engine::Runtime::asof_dependent(&self, &datumesh_core::descriptor::FunctionDescriptor) -> bool
 pub fn datumesh_engine::Runtime::evaluate(&self, &datumesh_core::descriptor::FunctionDescriptor, &datumesh_core::model::Cell, &mut dyn datumesh_engine::Inputs, &mut datumesh_engine::Budget) -> core::result::Result<datumesh_core::model::Scalar, datumesh_engine::EvalError>
 pub fn datumesh_engine::Runtime::lang(&self) -> &str
+pub fn datumesh_engine::Runtime::stopping(&self, &datumesh_core::descriptor::FunctionDescriptor) -> datumesh_engine::Stopping
 impl datumesh_engine::Runtime for datumesh_engine::native_test::NativeTest
 pub fn datumesh_engine::native_test::NativeTest::asof_dependent(&self, &datumesh_core::descriptor::FunctionDescriptor) -> bool
 pub fn datumesh_engine::native_test::NativeTest::evaluate(&self, &datumesh_core::descriptor::FunctionDescriptor, &datumesh_core::model::Cell, &mut dyn datumesh_engine::Inputs, &mut datumesh_engine::Budget) -> core::result::Result<datumesh_core::model::Scalar, datumesh_engine::EvalError>
 pub fn datumesh_engine::native_test::NativeTest::lang(&self) -> &str
+pub fn datumesh_engine::native_test::NativeTest::stopping(&self, &datumesh_core::descriptor::FunctionDescriptor) -> datumesh_engine::Stopping
 pub fn datumesh_engine::also_computed(alloc::vec::Vec<datumesh_core::model::Args>)
 pub fn datumesh_engine::keep_unstored<T>(impl core::ops::function::FnOnce() -> T) -> (T, datumesh_engine::Unstored)
 pub fn datumesh_engine::kept_at_limit<T>(impl core::ops::function::FnOnce() -> T) -> (T, core::option::Option<u64>)

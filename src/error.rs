@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use datumesh_core::Fault;
+use datumesh_core::{Cell, Fault};
 use std::sync::Arc;
 
 /// A store failure, as the engine reports it.
@@ -57,6 +57,20 @@ impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&*self.inner)
     }
+}
+
+/// A cell whose own formula said that there is no value, and why (SPEC 15.12, `stop`). Every cell above it has
+/// stopped with it: nothing catches a stop. Provisional.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stopped {
+    /// The cell whose own formula stopped: the one asked for, or one below it.
+    pub cell: Cell,
+    /// The text of its `stop`, exactly as the formula writes it.
+    pub text: String,
+    /// When another mesh said so ([`EvalError::StoppedElsewhere`]): what it said, to be passed on as it is. `cell` is
+    /// then the cell here that read it.
+    pub said: Option<datumesh_core::Stopped>,
 }
 
 /// What evaluating a function can fail with: returned by [`Inputs::read`](crate::Inputs::read)
@@ -130,7 +144,18 @@ pub enum EvalError {
     /// stored for the cell. Returned by a read (an input that faulted, a computed slice with a
     /// member without a value, a transaction time after the asof), the runtime may catch it
     /// where its language allows. Since 0.3.0.
+    ///
+    /// With [`Fault::Stop`] (provisional) a read says that the cell read has stopped: the reading cell has
+    /// stopped too ([`Answer::Stopped`](crate::Answer::Stopped)), whatever the runtime returns after it.
     Fault(datumesh_core::Fault),
+    /// The function evaluated stops, with this text (SPEC 15.12): returned by a runtime for a `stop` of its own
+    /// function, never by a read. The cell has no value, and nothing above it has one
+    /// ([`Answer::Stopped`](crate::Answer::Stopped)). A text that an envelope cannot carry (empty, over 1024
+    /// bytes, not valid by SPEC 3.5) is the runtime's mistake. Provisional.
+    Stopped(String),
+    /// A cell the function read is another mesh's, and that mesh answered that it stopped, with this: returned by a
+    /// runtime that reads from other meshes. It stands as a stop of a cell read here does. Provisional.
+    StoppedElsewhere(datumesh_core::Stopped),
     /// A blob's content could not be obtained ([`Inputs::read_blob`](crate::Inputs::read_blob)):
     /// the store has none for its SHA-256, or what it has is not the blob's (another length or
     /// hash). The evaluator's failure, not a fault of the cell (SPEC 15.12,
@@ -159,6 +184,8 @@ impl fmt::Display for EvalError {
             EvalError::InputNotCovered { cell_id } => write!(f, "input cell {cell_id} has no value as of the asof"),
             EvalError::InvalidInput(e) => write!(f, "invalid input cell: {e}"),
             EvalError::Fault(c) => write!(f, "evaluation fault {c}"),
+            EvalError::Stopped(text) => write!(f, "stopped: {text}"),
+            EvalError::StoppedElsewhere(s) => write!(f, "stopped: {}", s.text),
             EvalError::BlobUnavailable { sha256, reason } => {
                 write!(f, "the content of blob {sha256} is unavailable: {reason}")
             }
@@ -308,11 +335,15 @@ pub enum EngineError {
     /// `E_CANON_LIMIT` (more than 64 overrides). Since 0.5.0.
     Override(String),
     /// A scenario's cell has no value, or a fault in its scope (`not_covered`): the fault if
-    /// any, as [`Answer::NotCovered`](crate::Answer::NotCovered). Since 0.5.0.
+    /// any, as [`Answer::NotCovered`](crate::Answer::NotCovered). Since 0.5.0. A stop is not one of these faults:
+    /// it is [`EngineError::Stopped`].
     NotCovered {
         /// The evaluation fault, if the cell has no value because of one.
         fault: Option<Fault>,
     },
+    /// A scenario's cell stopped, or read one that did (SPEC 5.9, 15.12), as
+    /// [`Answer::Stopped`](crate::Answer::Stopped). Provisional.
+    Stopped(Box<Stopped>),
     /// A solve found no solution (`E_WHATIF_NO_SOLUTION`): no sign change over the interval,
     /// or the request's fuel ran out before the bisection converged (never a partial answer).
     /// Since 0.5.0.
@@ -359,6 +390,9 @@ impl fmt::Display for EngineError {
             EngineError::Override(code) => write!(f, "scenario override refused: {code}; nothing was computed"),
             EngineError::NotCovered { fault: Some(fault) } => write!(f, "not covered in the scenario: {fault}"),
             EngineError::NotCovered { fault: None } => f.write_str("not covered in the scenario"),
+            EngineError::Stopped(s) => {
+                write!(f, "stopped in the scenario: {} (at {})", s.text, crate::eval::canonical_call(&s.cell))
+            }
             EngineError::WhatifNoSolution => {
                 f.write_str("E_WHATIF_NO_SOLUTION: no solution in the interval, or the fuel ran out")
             }

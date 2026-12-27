@@ -16,7 +16,7 @@ use datumesh_core::{
 
 use crate::check::{check_args, check_no_slice};
 use crate::engine::{Engine, STORED};
-use crate::error::{EngineError, StoreError};
+use crate::error::{EngineError, Stopped, StoreError};
 use crate::eval::{Done, Req};
 use crate::runtime::{Budget, Pattern, SlicePattern};
 use crate::slice::cells_slice;
@@ -264,7 +264,8 @@ impl Engine {
     /// is labelled a scenario, not a fact.
     ///
     /// Errors: [`EngineError::Override`] for overrides that are not valid (or more than 64),
-    /// [`EngineError::NotCovered`] when the cell has no value (a fault in scope included), and
+    /// [`EngineError::NotCovered`] when the cell has no value (a fault in scope included),
+    /// [`EngineError::Stopped`] when it stopped, or a solve's `target` did under a value tried, and
     /// [`EngineError::WhatifNoSolution`] for a solve without a solution or out of fuel. The
     /// usual request errors (asof, arguments, unlicensed, budget) are those of `get`.
     pub fn whatif(
@@ -714,7 +715,10 @@ fn scoped_value(req: &mut Req<'_>, target: &Cell, desc: &Arc<FunctionDescriptor>
     }
     match req.scope_run(target.clone(), desc.clone())? {
         Done::Value(a) => Ok(a.value.clone()),
-        Done::Fault(f) => Err(EngineError::NotCovered { fault: Some(f.fault) }),
+        Done::Fault(f) => Err(match &f.stop {
+            Some(s) => EngineError::Stopped(Box::new(Stopped::clone(s))),
+            None => EngineError::NotCovered { fault: Some(f.fault) },
+        }),
         Done::NotCovered | Done::Unsigned(..) | Done::Withdrawn(_) => Err(EngineError::NotCovered { fault: None }),
     }
 }

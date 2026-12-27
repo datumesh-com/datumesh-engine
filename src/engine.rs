@@ -16,10 +16,10 @@ use datumesh_store::Store;
 use crate::cache::{Cache, Parsed};
 use crate::check::{check_args, check_no_slice};
 use crate::clock::{Clock, SystemClock};
-use crate::error::{ConfigError, EngineError, EvalError, StoreError};
+use crate::error::{ConfigError, EngineError, EvalError, Stopped, StoreError};
 use crate::eval::{exhausted, is_instant, parse_stored, Done, Req, Use};
 use crate::memo::{Limits, Memo};
-use crate::runtime::{Budget, Runtime};
+use crate::runtime::{Budget, Runtime, Stopping};
 use crate::slice::{extent_cells, spec_of, Spec};
 
 /// How the engine stores the manifests of the slices its receipts read (CONTRACT-guard-patch G1).
@@ -61,7 +61,8 @@ pub enum Answer {
     /// `fault: None`: the function is unknown then, a stored cell has no version answering
     /// then, or a computed cell reads such an input. `fault: Some(code)`: the cell is a
     /// computed cell whose evaluation faulted (SPEC 15.12): it has no value, deterministically
-    /// (the envelope's `fault`, SPEC 5.5). Since 0.3.0 the variant carries `fault`.
+    /// (the envelope's `fault`, SPEC 5.5). Since 0.3.0 the variant carries `fault`. It is never
+    /// `Fault::Stop`: a cell that stopped is [`Stopped`](Answer::Stopped).
     NotCovered {
         /// The evaluation fault, if the cell has no value because of one.
         fault: Option<Fault>,
@@ -77,6 +78,10 @@ pub enum Answer {
         /// The reason: the withdrawal's `withdrawn` member.
         reason: String,
     },
+    /// The cell stopped (SPEC 15.12, `E_FORMULA_STOP`): its own formula, or that of a cell it reads at any
+    /// depth, said that there is no value, and why. No receipt is given, one from before included: this is the
+    /// current answer. Provisional.
+    Stopped(Stopped),
 }
 
 impl Answer {
@@ -306,6 +311,7 @@ impl EngineBuilder {
             receipts: Cache::weighed(RECEIPT_CACHE, self.cache_bytes / RECEIPT_SHARE, Parsed::weight),
             receipts_parsed: AtomicU64::new(0),
             asof_dependent: Cache::new(DESCRIPTOR_CACHE),
+            stopping: Cache::new(DESCRIPTOR_CACHE),
             evaluator: Mutex::new(()),
         })
     }
@@ -349,6 +355,8 @@ pub struct Engine {
     /// Whether a function is asof-dependent, by function hash: a pure function of the
     /// descriptor, which a runtime may take long to derive (it is asked on every frame).
     pub(crate) asof_dependent: Cache<bool>,
+    /// What each function's body says of stopping, by function hash: a pure function of the descriptor.
+    stopping: Cache<Arc<Stopping>>,
     /// Evaluations run one at a time (single-flight); answers from the memo do not wait.
     pub(crate) evaluator: Mutex<()>,
 }
@@ -598,7 +606,10 @@ impl Engine {
         };
         Ok(match done {
             Done::Value(ans) => Answer::Receipt(ans.bytes.to_vec()),
-            Done::Fault(fa) => Answer::NotCovered { fault: Some(fa.fault) },
+            Done::Fault(fa) => match &fa.stop {
+                Some(s) => Answer::Stopped(Stopped::clone(s)),
+                None => Answer::NotCovered { fault: Some(fa.fault) },
+            },
             Done::Withdrawn(w) => Answer::Withdrawn { receipt: w.bytes.to_vec(), reason: w.reason.clone() },
             Done::NotCovered | Done::Unsigned(..) => Answer::NOT_COVERED,
         })
@@ -740,6 +751,16 @@ impl Engine {
         let b = self.runtimes.get(&desc.lang).is_some_and(|rt| rt.asof_dependent(desc));
         self.asof_dependent.insert(fn_hash.to_string(), b);
         b
+    }
+
+    /// What the body of the function `fn_hash` (descriptor `desc`) says of stopping, cached by hash.
+    pub(crate) fn stopping(&self, fn_hash: &str, desc: &FunctionDescriptor) -> Arc<Stopping> {
+        if let Some(s) = self.stopping.get(fn_hash) {
+            return s;
+        }
+        let s = Arc::new(self.runtimes.get(&desc.lang).map(|rt| rt.stopping(desc)).unwrap_or_default());
+        self.stopping.insert(fn_hash.to_string(), s.clone());
+        s
     }
 
     /// The parsed descriptor of `fn_hash`, cached.

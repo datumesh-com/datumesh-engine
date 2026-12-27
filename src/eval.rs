@@ -23,7 +23,7 @@ use crate::acceptance::{decide, is_open, overridable, Rule, Verdict};
 use crate::cache::Parsed;
 use crate::check::{check_args, valid_args};
 use crate::engine::{Engine, ManifestPolicy, STORED};
-use crate::error::{EngineError, EvalError, StoreError};
+use crate::error::{EngineError, EvalError, Stopped, StoreError};
 use crate::memo::Entry;
 use crate::runtime::{Budget, FnBinding, Input, Inputs, Member, Pattern, ReceiptTerms, SlicePattern};
 use crate::sign::receipt_json;
@@ -183,6 +183,8 @@ pub(crate) struct FaultAns {
     pub(crate) id: String,
     pub(crate) cell: Cell,
     pub(crate) fault: Fault,
+    /// With [`Fault::Stop`], and only then: the cell whose own function stopped, this one or one below it, and its text.
+    pub(crate) stop: Option<Arc<Stopped>>,
     /// The instant the fault holds from: the latest of what the evaluation read and relied
     /// on (as of the asof, for an asof-dependent fault).
     pub(crate) known: String,
@@ -377,6 +379,15 @@ pub(crate) struct Pend {
     id: String,
     desc: Arc<FunctionDescriptor>,
     asof: String,
+    /// A member of a slice that is looked through whole ([`Req::can_stop`]): one without a value does not end the read,
+    /// so those after it stay to be evaluated, unless it stopped.
+    whole: bool,
+}
+
+/// Why a cell has no value: a fault, or a stop of its own or of a cell below it.
+enum Why {
+    Fault(Fault),
+    Stop(Arc<Stopped>),
 }
 
 /// What a runtime read: a cell (as of the asof, or of `at`), or a slice.
@@ -532,6 +543,8 @@ pub(crate) struct Req<'e> {
     /// The function names each function name reaches through declared inputs, itself
     /// included, as of the request's asof (see [`Req::dependent`]).
     closures: HashMap<String, Arc<HashSet<String>>>,
+    /// Whether the functions read by a name as of an instant can stop, once asked ([`Req::can_stop`]).
+    stops: HashMap<(String, String), bool>,
     /// A current read (CONTRACT-guard-patch G10): stores as one, whatever its asof.
     current: bool,
     /// Reads nothing kept in memory by other requests, and writes nothing ([`Req::apart`]).
@@ -572,6 +585,8 @@ enum SliceOutcome {
     /// A member over a computed function has no value (since the instant given); with the lists below the members asked
     /// that the scenario does not reach.
     Absent(String, BTreeSet<usize>),
+    /// A member over a computed function stopped, the first in key order; with those lists.
+    Stopped(Arc<FaultAns>, BTreeSet<usize>),
 }
 
 /// What [`Req::kept_slice`] found.
@@ -739,6 +754,7 @@ impl<'e> Req<'e> {
             missed_lists: HashMap::new(),
             missed_cells: HashMap::new(),
             closures: HashMap::new(),
+            stops: HashMap::new(),
             current: false,
             apart: false,
             horizon: None,
@@ -805,6 +821,49 @@ impl<'e> Req<'e> {
         let closure = Arc::new(seen);
         self.closures.insert(fn_name.to_string(), closure.clone());
         Ok(closure)
+    }
+
+    /// Whether a function read by the name `fn_name` as of `asof` can stop (SPEC 15.12): its body has a `stop`, or it reads
+    /// a function that can, by a name (any function bound to it at or before `asof`) or by a pin. Asked only once a member
+    /// of a slice has no value, and kept for the request.
+    fn can_stop(&mut self, fn_name: &str, asof: &str) -> Result<bool, EvalError> {
+        let key = (fn_name.to_string(), asof.to_string());
+        if let Some(known) = self.stops.get(&key) {
+            return Ok(*known);
+        }
+        let can = self.reaches_stop(fn_name, asof)?;
+        self.stops.insert(key, can);
+        Ok(can)
+    }
+
+    /// [`Req::can_stop`], worked out: each name and each function once.
+    fn reaches_stop(&self, fn_name: &str, asof: &str) -> Result<bool, EvalError> {
+        let mut names: HashSet<String> = HashSet::from([fn_name.to_string()]);
+        let mut hashes: HashSet<String> = HashSet::new();
+        let mut read = vec![fn_name.to_string()];
+        while let Some(name) = read.pop() {
+            let mut todo = self.eng.store.bound_functions(&name, asof).map_err(store_err("bound_functions"))?;
+            // What another mesh's function reads may not all be known here: it is taken as one that can (SPEC 9.6).
+            if todo.is_empty() && host_of(&name) != self.eng.host {
+                return Ok(true);
+            }
+            while let Some(hash) = todo.pop() {
+                if !hashes.insert(hash.clone()) {
+                    continue;
+                }
+                let Some(desc) = self.eng.descriptor_of(&hash).map_err(eng_eval)? else { return Ok(true) };
+                if desc.lang == STORED {
+                    continue;
+                }
+                let body = self.eng.stopping(&hash, &desc);
+                if body.own {
+                    return Ok(true);
+                }
+                todo.extend(body.pinned.iter().cloned());
+                read.extend(desc.inputs.iter().filter(|n| names.insert((*n).clone())).cloned());
+            }
+        }
+        Ok(false)
     }
 
     /// The scenario's override of cell `id`, if any.
@@ -1068,7 +1127,7 @@ impl<'e> Req<'e> {
     ) -> Result<Done, EngineError> {
         let id = cell.id();
         let asof = self.asof.clone();
-        self.run_roots(vec![Pend { cell, id: id.clone(), desc, asof: asof.clone() }], unsigned)?;
+        self.run_roots(vec![Pend { cell, id: id.clone(), desc, asof: asof.clone(), whole: false }], unsigned)?;
         self.done_at(&asof, &id)
             .cloned()
             .ok_or_else(|| EngineError::Runtime { cell_id: id, message: "no answer".into() })
@@ -1209,13 +1268,18 @@ impl<'e> Req<'e> {
                         match &d {
                             Done::Value(a) => self.learned.push(Entry::Value(a.clone())),
                             // A member without a value ends a computed slice's read: the members
-                            // after it (in key order) are not evaluated.
+                            // after it (in key order) are not evaluated, unless the slice is looked
+                            // through whole and this one did not stop.
                             _ => {
+                                let mut stopped = false;
                                 if let Done::Fault(fa) = &d {
+                                    stopped = fa.stop.is_some();
                                     self.learned.push(Entry::Fault(fa.clone()));
                                 }
                                 if let Some(parent) = stack.last_mut() {
-                                    parent.pending.clear();
+                                    if stopped || !parent.pending.last().is_some_and(|p| p.whole) {
+                                        parent.pending.clear();
+                                    }
                                 }
                             }
                         }
@@ -1316,7 +1380,7 @@ impl<'e> Req<'e> {
         while let Some((c, expanded)) = stack.pop() {
             if expanded {
                 let cell = c.receipt.receipt.cell().clone();
-                out.push(Pend { cell, id: c.id.clone(), desc: c.desc.clone(), asof: asof.clone() });
+                out.push(Pend { cell, id: c.id.clone(), desc: c.desc.clone(), asof: asof.clone(), whole: false });
                 continue;
             }
             // One answered for another cell of the request needs nothing below it.
@@ -2002,7 +2066,8 @@ impl<'e> Req<'e> {
             )),
             Lookup::Ready(_) => Ok(Check::Differs),
             Lookup::Eval(desc) => {
-                Ok(Check::Pending(vec![Pend { cell: cell.clone(), id: id.to_string(), desc, asof: when }]))
+                let p = Pend { cell: cell.clone(), id: id.to_string(), desc, asof: when, whole: false };
+                Ok(Check::Pending(vec![p]))
             }
         }
     }
@@ -2207,7 +2272,8 @@ impl<'e> Req<'e> {
                 return Ok(Check::Differs);
             }
         }
-        let now = match self.slice_at(&name, slice.clone(), desc, spec, given, asof).map_err(fail)? {
+        // Not looked through whole: a member without a value says that it differs, whatever those after it give.
+        let now = match self.slice_at(&name, slice.clone(), desc, spec, given, asof, false).map_err(fail)? {
             SliceOutcome::Ready(s) => s,
             // Of given cells, none is evaluated for a check: the list may have changed, and an old cell that the runtime
             // would not ask for any more must neither fail the request nor cost an evaluation. They are proved from what is
@@ -2217,7 +2283,7 @@ impl<'e> Req<'e> {
                 return Ok(if differs { Check::Differs } else { Check::Prove(list) });
             }
             SliceOutcome::Pending(list) => return Ok(Check::Pending(list)),
-            SliceOutcome::Absent(..) => return Ok(Check::Differs),
+            SliceOutcome::Absent(..) | SliceOutcome::Stopped(..) => return Ok(Check::Differs),
         };
         self.budget.work(1 + now.members.len() as u64).map_err(fail)?;
         let same = match old {
@@ -2231,6 +2297,8 @@ impl<'e> Req<'e> {
     /// The slice `slice` of function `fn_name` (descriptor `desc`) as of `asof`: for a
     /// stored function its members from the store; for a computed one the cells of its
     /// extent, or the cells `given`, each answered (pending when one is not yet); a version slice's versions.
+    /// `whole`: a read, for which a member without a value does not end the slice when its function can stop.
+    #[allow(clippy::too_many_arguments)]
     fn slice_at(
         &mut self,
         fn_name: &str,
@@ -2239,6 +2307,7 @@ impl<'e> Req<'e> {
         spec: Spec,
         given: Option<&Given>,
         asof: &str,
+        whole: bool,
     ) -> Result<SliceOutcome, EvalError> {
         // Every place that keeps or finds the read goes by this key, never by the slice id alone.
         let id = given.map_or_else(|| slice.id().to_string(), |g| g.key.clone());
@@ -2277,12 +2346,17 @@ impl<'e> Req<'e> {
                     Some(g) => g.cells.clone(),
                     None => extent_cells(fn_name, &fn_hash, &desc, pattern).map_err(EvalError::InvalidInput)?,
                 };
-                let mut pending = Vec::new();
+                let mut pending: Vec<Pend> = Vec::new();
                 let mut absent: Option<String> = None;
+                let mut stopped: Option<Arc<FaultAns>> = None;
                 // In key order, up to the first member without a value (SPEC 15.13, 15.12):
                 // members after it are neither evaluated nor charged. Members not answered yet
                 // before it are evaluated first (in key order; the run stops pushing them at
-                // the first that has no value).
+                // the first that has no value). Where the function can stop, an ordinary member without
+                // a value does not end it (15.12): one after it may stop, and no fault hides that. A
+                // member that stopped ends it, once those before it are answered: the first in key order
+                // is the answer.
+                let mut through = false;
                 let mut below = BTreeSet::new();
                 for cell in cells {
                     let id = cell.id();
@@ -2290,23 +2364,42 @@ impl<'e> Req<'e> {
                     if !self.lists_missed.is_empty() {
                         below.extend(self.lists_below(asof, &id).copied());
                     }
-                    match found {
-                        Lookup::Ready(Done::Value(a)) => member_ans.push(a),
-                        Lookup::Ready(Done::Fault(fa)) => {
-                            absent = Some(fa.known.clone());
+                    let known = match found {
+                        Lookup::Ready(Done::Value(a)) => {
+                            member_ans.push(a);
+                            continue;
+                        }
+                        Lookup::Eval(d) => {
+                            pending.push(Pend { cell, id, desc: d, asof: asof.to_string(), whole: false });
+                            continue;
+                        }
+                        Lookup::Ready(Done::Fault(fa)) if fa.stop.is_some() => {
+                            stopped = Some(fa);
                             break;
                         }
-                        Lookup::Ready(_) => {
-                            absent = Some(MIN_INSTANT.to_string());
-                            break;
-                        }
-                        Lookup::Eval(d) => pending.push(Pend { cell, id, desc: d, asof: asof.to_string() }),
+                        Lookup::Ready(Done::Fault(fa)) => fa.known.clone(),
+                        Lookup::Ready(_) => MIN_INSTANT.to_string(),
+                    };
+                    if absent.is_none() {
+                        through = whole && self.can_stop(fn_name, asof)?;
+                    }
+                    absent = Some(absent.map_or(known.clone(), |k| k.max(known)));
+                    if !through {
+                        break;
                     }
                 }
                 if !pending.is_empty() {
+                    pending.iter_mut().for_each(|p| p.whole = through);
                     return Ok(SliceOutcome::Pending(pending));
                 }
-                if let Some(known) = absent {
+                if let Some(fa) = stopped {
+                    return Ok(SliceOutcome::Stopped(fa, below));
+                }
+                if let Some(mut known) = absent {
+                    // It rests on every member that was looked at to see that none stopped.
+                    if through {
+                        known = member_ans.iter().map(|a| a.lo.clone()).fold(known, String::max);
+                    }
                     return Ok(SliceOutcome::Absent(known, below));
                 }
                 for a in &member_ans {
@@ -2822,7 +2915,7 @@ impl<'e> Req<'e> {
                     continue;
                 }
                 let id = cell.id();
-                self.companions.push(Pend { cell, id, desc: f.desc.clone(), asof: f.asof.clone() });
+                self.companions.push(Pend { cell, id, desc: f.desc.clone(), asof: f.asof.clone(), whole: false });
             }
         }
         let fail = |e: EvalError| engine_error(e, &f.id);
@@ -2844,10 +2937,27 @@ impl<'e> Req<'e> {
                 if matches!(result, Err(EvalError::Fault(Fault::Future))) && (future_seen || asof_read) {
                     let read: Vec<Rd> = read.into_values().collect();
                     let facts = self.facts(&read, names);
-                    let fa = self.fault_answer(f, facts, &fault_deps, Fault::Future, None, false)?;
+                    let fa = self.fault_answer(f, facts, &fault_deps, Why::Fault(Fault::Future), None, false)?;
                     return Ok(Step::Done(Done::Fault(fa)));
                 }
                 return Ok(Step::Done(Done::NotCovered));
+            }
+            Some(Stop::Stopped(stopped)) => {
+                budget.finish_attempt();
+                // The cell has stopped too, whatever the runtime made of it. The times come before the cells
+                // here as well (SPEC 15.13).
+                let future = matches!(result, Err(EvalError::Fault(Fault::Future))) && (future_seen || asof_read);
+                let read: Vec<Rd> = read.into_values().collect();
+                let facts = self.facts(&read, names);
+                let fa = if future {
+                    self.fault_answer(f, facts, &fault_deps, Why::Fault(Fault::Future), None, false)?
+                } else {
+                    let latest = facts.latest.clone().max(fault_known).max(compared);
+                    let latest = (!(declared || asof_read)).then_some(latest);
+                    let memo = !unmemo && !at_read;
+                    self.fault_answer(f, facts, &fault_deps, Why::Stop(stopped), latest.as_deref(), memo)?
+                };
+                return Ok(Step::Done(Done::Fault(fa)));
             }
             Some(Stop::Fatal(e)) => return Err(fail(e)),
             None => {}
@@ -2856,14 +2966,37 @@ impl<'e> Req<'e> {
         let read: Vec<Rd> = read.into_values().collect();
         let value = match result {
             Ok(v) => v,
-            Err(EvalError::Fault(code)) => {
+            Err(EvalError::Fault(Fault::Stop)) => {
+                return Err(EngineError::Runtime {
+                    cell_id: f.id.clone(),
+                    message: "the runtime returned a stop without its text, and no cell it read stopped".into(),
+                })
+            }
+            Err(e @ (EvalError::Fault(_) | EvalError::Stopped(_) | EvalError::StoppedElsewhere(_))) => {
+                let why = match e {
+                    EvalError::Fault(code) => Why::Fault(code),
+                    EvalError::Stopped(text) => {
+                        if let Err(e) = datumesh_core::Stopped::new(&text) {
+                            return Err(EngineError::Runtime {
+                                cell_id: f.id.clone(),
+                                message: format!("the runtime returned a stop whose text no envelope carries: {e}"),
+                            });
+                        }
+                        Why::Stop(Arc::new(Stopped { cell: f.cell.clone(), text, said: None }))
+                    }
+                    EvalError::StoppedElsewhere(said) => {
+                        let (cell, text) = (f.cell.clone(), said.text.clone());
+                        Why::Stop(Arc::new(Stopped { cell, text, said: Some(said) }))
+                    }
+                    e => return Err(fail(e)),
+                };
                 // Where the fault holds from: as a receipt's asof would be, had it a value. A
                 // fault a read returned (caught or not) is a cell's: memoised as its own.
                 let facts = self.facts(&read, names);
                 let latest = facts.latest.clone().max(fault_known).max(compared);
                 let memo = !unmemo && !at_read;
                 let latest = (!(declared || asof_read)).then_some(latest);
-                let fa = self.fault_answer(f, facts, &fault_deps, code, latest.as_deref(), memo)?;
+                let fa = self.fault_answer(f, facts, &fault_deps, why, latest.as_deref(), memo)?;
                 return Ok(Step::Done(Done::Fault(fa)));
             }
             Err(EvalError::Suspended | EvalError::InputNotCovered { .. }) => {
@@ -2912,7 +3045,7 @@ impl<'e> Req<'e> {
         Ok(Step::Done(Done::Value(ans)))
     }
 
-    /// The answer of a faulted cell (SPEC 15.12) for frame `f`: the fault, which holds from
+    /// The answer of a faulted cell (SPEC 15.12) for frame `f`: the fault or the stop, which holds from
     /// the instant its receipt's asof would have, and rests on what the evaluation read
     /// (`facts`) and on the faulted cells `deps` and their names. `latest` is the latest
     /// instant of what it read and relied on, from which the instant is found; `None` for a
@@ -2923,10 +3056,14 @@ impl<'e> Req<'e> {
         f: &Frame,
         mut facts: Facts,
         deps: &[Arc<FaultAns>],
-        fault: Fault,
+        why: Why,
         latest: Option<&str>,
         memo: bool,
     ) -> Result<Arc<FaultAns>, EngineError> {
+        let (fault, stop) = match why {
+            Why::Fault(fault) => (fault, None),
+            Why::Stop(stopped) => (Fault::Stop, Some(stopped)),
+        };
         facts.memo &= deps.iter().all(|d| d.memo);
         facts.rest_on_faults(deps);
         let faulted: Vec<String> = deps.iter().map(|d| d.id.clone()).collect();
@@ -2947,6 +3084,7 @@ impl<'e> Req<'e> {
             id: f.id.clone(),
             cell: f.cell.clone(),
             fault,
+            stop,
             known,
             lo,
             hi,
@@ -3708,6 +3846,8 @@ enum Stop {
     Pending(Vec<Pend>),
     /// An input with no value: neither has this cell.
     NotCovered,
+    /// A cell read stopped, or a member of a slice read: so has this cell.
+    Stopped(Arc<Stopped>),
     Fatal(EvalError),
 }
 
@@ -3853,6 +3993,7 @@ impl Reader<'_, '_> {
             Lookup::Ready(Done::Fault(fa)) => {
                 let known = fa.known.clone();
                 self.fault(&known, Some(fa.clone()));
+                self.stop = fa.stop.clone().map(Stop::Stopped);
                 Err(EvalError::Fault(fa.fault))
             }
             Lookup::Ready(Done::NotCovered | Done::Unsigned(..) | Done::Withdrawn(_)) => {
@@ -3860,7 +4001,7 @@ impl Reader<'_, '_> {
                 Err(EvalError::InputNotCovered { cell_id: id })
             }
             Lookup::Eval(desc) => {
-                self.stop = Some(Stop::Pending(vec![Pend { cell, id, desc, asof: when }]));
+                self.stop = Some(Stop::Pending(vec![Pend { cell, id, desc, asof: when, whole: false }]));
                 Err(EvalError::Suspended)
             }
         }
@@ -3875,7 +4016,7 @@ impl Reader<'_, '_> {
         given: Option<&Given>,
     ) -> Result<Arc<SliceRead>, EvalError> {
         let asof = self.asof.clone();
-        match self.req.slice_at(fn_name, slice, desc, spec, given, &asof)? {
+        match self.req.slice_at(fn_name, slice, desc, spec, given, &asof, true)? {
             SliceOutcome::Ready(s) => {
                 // 1 + members, once the members are obtained.
                 self.budget.charge_shared(1 + s.members.len() as u64)?;
@@ -3891,6 +4032,14 @@ impl Reader<'_, '_> {
                 self.lists_missed.extend(below);
                 self.fault(&known, None);
                 Err(EvalError::Fault(Fault::Absent))
+            }
+            SliceOutcome::Stopped(fa, below) => {
+                self.lists_missed.extend(below);
+                // It rests on the members before the one that stopped as well, which have no entry here: not memoised.
+                self.unmemo = true;
+                self.fault(&fa.known, Some(fa.clone()));
+                self.stop = fa.stop.clone().map(Stop::Stopped);
+                Err(EvalError::Fault(Fault::Stop))
             }
         }
     }
@@ -3910,6 +4059,7 @@ impl Reader<'_, '_> {
         match &self.stop {
             Some(Stop::Pending(..)) => Some(EvalError::Suspended),
             Some(Stop::NotCovered) => Some(EvalError::InputNotCovered { cell_id: String::new() }),
+            Some(Stop::Stopped(_)) => Some(EvalError::Fault(Fault::Stop)),
             Some(Stop::Fatal(e)) => Some(e.clone()),
             None => None,
         }

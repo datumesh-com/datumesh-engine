@@ -22,7 +22,7 @@ use crate::whatif::Scope;
 pub enum Outcome {
     /// Its value.
     Value(Scalar),
-    /// It has no value: a fault of its evaluation, or none (an input without a value).
+    /// It has no value: a fault of its evaluation ([`Fault::Stop`] when it stopped), or none (an input without a value).
     None(Option<Fault>),
     /// It could not be worked out: no licence for it now, over the limit, an input that cannot be had.
     Refused(EngineError),

@@ -151,6 +151,17 @@
 //! memo too. A fault that rests on an absent slice member or on an input with no value is not
 //! memoised.
 //!
+//! # Stops (provisional)
+//!
+//! A runtime's [`EvalError::Stopped`] (SPEC 15.12, `stop`) gives the cell no value, and no cell above it: every cell
+//! that reads it has stopped with the same [`Stopped`], the cell whose own function stopped and its text. The engine
+//! makes sure of it, whatever a runtime returns after the read. The answer is [`Answer::Stopped`] ([`EngineError::Stopped`]
+//! in a scenario); there is no receipt, nothing is stored, and a receipt from before is not given in its place. It is
+//! memoised as a fault is. A slice with a member that stopped is the first such stop in key order. Where the slice's
+//! function can stop ([`Runtime::stopping`], followed through the functions it reads), a member without a value does
+//! not end the read: the members after it are evaluated and charged, and the slice is `E_FORMULA_ABSENT` only when none
+//! of them stopped.
+//!
 //! # Suspension
 //!
 //! A request that must sign a receipt under a suspended mesh namespace (SPEC 9.9) fails with
@@ -304,6 +315,7 @@
 //! | `Ok(Answer::NotCovered { fault: None })` | the name has no binding as of A, the function hash is unknown, a stored cell has no version answering as of A, or a computed cell read an input with none | `not_covered` |
 //! | `Ok(Answer::Withdrawn { receipt, reason })` | a stored cell whose latest version as of A is a withdrawal (8.1; since 0.6.0): no value, the withdrawal's bytes and reason | `not_covered` with the `withdrawn` member |
 //! | `Ok(Answer::NotCovered { fault: Some(f) })` | the cell's evaluation faulted (SPEC 15.12): it has no value, deterministically | `not_covered`, `fault` = `f.as_str()` (`E_FORMULA_DIV_ZERO`, ...) |
+//! | `Ok(Answer::Stopped(s))` | the cell's formula, or that of a cell below it, stopped (SPEC 15.12; provisional) | `not_covered`, `fault` = `E_FORMULA_STOP`, `stop` with `s.text` and the call of `s.cell`; never `stale` |
 //! | `Err(Invalid(e))` | a malformed request (asof, slice, arguments against the signature) | `bad_request`, `error` = `e.code()` |
 //! | `Err(NameUnresolved { .. })` | an input's name has no binding as of A | `error`, `E_FN_UNAVAILABLE` |
 //! | `Err(UndeclaredInput { .. })` | a function read a name it does not declare | `error`, `E_INPUT_UNDECLARED` |
@@ -377,10 +389,10 @@ pub use engine::{
     Answer, Engine, EngineBuilder, ManifestPolicy, MemoStats, ReceiptResolver, SummaryFn, DEFAULT_DEPTH_LIMIT,
     DEFAULT_FUEL, DEFAULT_MEMO_CAPACITY, DEFAULT_WORK_FACTOR,
 };
-pub use error::{ConfigError, EngineError, EvalError, StoreError};
+pub use error::{ConfigError, EngineError, EvalError, Stopped, StoreError};
 pub use recheck::{Outcome, Rechecked, Rechecker};
 pub use runtime::{
-    also_computed, Budget, FnBinding, Input, Inputs, Member, Pattern, ReceiptTerms, Runtime, SlicePattern,
+    also_computed, Budget, FnBinding, Input, Inputs, Member, Pattern, ReceiptTerms, Runtime, SlicePattern, Stopping,
 };
 pub use unstored::{keep_unstored, kept_at_limit, Unstored};
 pub use whatif::{ListMissed, Overrides, ScenarioAnswer, ScenarioOverride, Solve};

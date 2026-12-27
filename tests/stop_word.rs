@@ -766,7 +766,7 @@ fn gate_world() -> T {
         Ok(fnum(3.0 * x + 1.0))
     });
     define(&z.w, ABOVE, "above", &[GATE], &[], BIND_TX, |_, i, _| Ok(fnum(f(&i.read(GATE, &args(&[]))?) + 1.0)));
-    t
+    z
 }
 
 fn f(s: &Scalar) -> f64 {

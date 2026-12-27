@@ -1,6 +1,6 @@
 //! A stored cell s; one() reads s, two() reads one, three() reads two. Does a computed answer made while a version of s
 //! was signed ahead (recorded now, answering after the clock) or read in the past still serve the old value once that
-//! version answers? Uses only what engine 0.7.1 and 0.8.1 have (no kept_lists, kept_bytes, clear_kept,
+//! version answers? Uses only what engine 0.7.1 and 0.8.1 have (no kept_lists, cache_bytes, clear_kept,
 //! memo_known_through): the same file runs on both tags and on the present tree.
 //!
 //! Every case is checked on its own and all wrong ones are collected before the test fails, so one run tells which are

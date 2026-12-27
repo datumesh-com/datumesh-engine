@@ -16,7 +16,7 @@
 //!    again and again: every stopped try says `Some(n)`, n > 0; each balance runs about once in all (not tries x 40); it answers within 5 tries, by the
 //!    oracle, with the held receipts of the balances unchanged; b. the same with good marks (the checks are moved, not written anew); c. marks spoiled
 //!    and NO correction: proved without a run, answered at the first try, 0 runs; d. a question that only proves held figures and stops at ONE heavy new
-//!    figure: `Some(0)`, also the second try; e. a pinned past asof keeps nothing (None or `Some(0)`), a what-if None; f. `check_figures` over every
+//!    figure: `Some(0)`, also the second try; e. a pinned past asof keeps nothing (None or `Some(0)`), a what-if None; f. `recheck` over every
 //!    balance and `lowest` after a and b: no difference; g. random rounds.
 
 mod common;
@@ -146,8 +146,8 @@ fn spoil_marks(w: &World) {
 fn no_difference(w: &World, what: &str) {
     let mut cells = vec![w.cell(LOWEST, &[])];
     cells.extend((1..=DAYS).map(|d| w.cell(BAL, &[("d", n(d))])));
-    for f in w.engine().check_figures(&cells, None).unwrap() {
-        assert!(!f.differs(), "{what}: check_figures finds a difference: {f:?}");
+    for f in w.engine().recheck(&cells, None).unwrap() {
+        assert!(!f.differs(), "{what}: recheck finds a difference: {f:?}");
     }
 }
 

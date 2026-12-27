@@ -9,7 +9,7 @@
 //! chain), without the run log, and `all` = the balances of the two codes of the last month, so that one question reads everything.
 //!
 //! a. 12 months, a fresh engine, one cell outside changed, all balances in one question: receipts parsed <= the receipts the store has (an upper
-//!    bound of the distinct ones read), default memory; b. the same with `kept_bytes` so small that the parsed receipts of the whole question do
+//!    bound of the distinct ones read), default memory; b. the same with `cache_bytes` so small that the parsed receipts of the whole question do
 //!    not fit but a few months' lists do (a quarter of it is the receipts' share; an entry counts 2,500 + 3 x the receipt's bytes + 40 for each
 //!    input): still <= that and 10 %; c. a native that reads a list of recorded cells and asks `receipt_terms` of every member: the right licence
 //!    and signer for each, no parse beyond the distinct receipts, and the receipt of the figure is the same as of one that does not ask; d.
@@ -138,10 +138,10 @@ fn plain() -> World {
     world(Arc::new(AtomicBool::new(false)))
 }
 
-/// A fresh engine on the same store, with `kept_bytes` when given.
+/// A fresh engine on the same store, with `cache_bytes` when given.
 fn fresh(w: &World, kept: Option<usize>) -> Arc<Engine> {
     w.engine_with(|b| match kept {
-        Some(k) => b.kept_bytes(k),
+        Some(k) => b.cache_bytes(k),
         None => b,
     })
 }
@@ -230,7 +230,7 @@ fn e_a_tampered_receipt_is_refused_as_today() {
     assert!(!matches!(r, Ok(datumesh_engine::Answer::Receipt(_))), "refused as today: {r:?}");
 }
 
-/// f. The memory never holds more than its share: with many receipts and a small `kept_bytes` the memo's bytes stay within it.
+/// f. The memory never holds more than its share: with many receipts and a small `cache_bytes` the memo's bytes stay within it.
 #[test]
 fn f_the_memory_never_holds_more_than_its_share() {
     let w = after_one_change();

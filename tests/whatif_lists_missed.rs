@@ -4,8 +4,8 @@
 //! `all()` answers 140; `between(1 Jan, 31 Dec)` answers 100 and says nothing, though r2 belongs to ITS list. The values stay as they are; the
 //! answer must SAY it.
 //!
-//! API (provisional, additive): `ScenarioAnswer.not_reached: Vec<NotReached>` (empty when nothing is to be said, sorted by the list's id);
-//! `#[non_exhaustive] pub struct NotReached { pub list: Slice, pub not_added: Vec<Cell>, pub not_removed: Vec<Cell> }` (each sorted by cell id).
+//! API (provisional, additive): `ScenarioAnswer.lists_missed: Vec<ListMissed>` (empty when nothing is to be said, sorted by the list's id);
+//! `#[non_exhaustive] pub struct ListMissed { pub list: Slice, pub not_added: Vec<Cell>, pub not_removed: Vec<Cell> }` (each sorted by cell id).
 //!
 //! THE RULE, for every list of a RECORDED function that the figure read, at any depth, and that no override of the scenario names (by its slice
 //! id): `not_added` is every cell the scenario gives a value (a value override, a cell in `add`, in `members`, the varied cell of a solve) that
@@ -153,7 +153,7 @@ fn between(from: &str, to: &str) -> Vec<(&'static str, datumesh_core::Scalar)> {
 }
 
 fn told(a: &ScenarioAnswer) -> Vec<(Vec<Cell>, Vec<Cell>)> {
-    a.not_reached.iter().map(|n| (n.not_added.clone(), n.not_removed.clone())).collect()
+    a.lists_missed.iter().map(|n| (n.not_added.clone(), n.not_removed.clone())).collect()
 }
 
 fn val(a: &ScenarioAnswer) -> String {
@@ -170,7 +170,7 @@ fn t1_the_trap() {
     let o = Overrides::new().slice(all_list(&w), vec![r2(&w)], vec![]);
     let a = ask(&e, &w, ALL, &[], &o);
     assert_eq!(val(&a), "140");
-    assert!(a.not_reached.is_empty(), "the list the override names is never listed: {:?}", a.not_reached);
+    assert!(a.lists_missed.is_empty(), "the list the override names is never listed: {:?}", a.lists_missed);
     let b = ask(&e, &w, BETWEEN, &between(FROM, TO), &o);
     assert_eq!(val(&b), "100", "the value stays as it was");
     assert_eq!(told(&b), vec![(vec![taking(&w, "2026-02-15", 2)], vec![])], "the range list and r2");
@@ -190,7 +190,7 @@ fn t2_range_edges() {
         ("2026-01-01", "2026-02-14", false),
     ] {
         let a = ask(&e, &w, BETWEEN, &between(from, to), &o);
-        assert_eq!(a.not_reached.is_empty(), !inside, "[{from} .. {to}]: {:?}", a.not_reached);
+        assert_eq!(a.lists_missed.is_empty(), !inside, "[{from} .. {to}]: {:?}", a.lists_missed);
     }
 }
 
@@ -213,7 +213,7 @@ fn t4_t5_a_list_read_twice_appears_once_and_two_figures_up_are_told() {
     let w = world();
     let e = w.engine();
     let o = Overrides::new().value(r2(&w).0, r2(&w).1);
-    assert_eq!(ask(&e, &w, TWICE, &[], &o).not_reached.len(), 1, "read twice, told once");
+    assert_eq!(ask(&e, &w, TWICE, &[], &o).lists_missed.len(), 1, "read twice, told once");
     let up = ask(&e, &w, UP2, &[], &o);
     assert_eq!(told(&up), vec![(vec![taking(&w, "2026-02-15", 2)], vec![])], "two figures up");
 }
@@ -285,7 +285,7 @@ fn t10_whatif_many_gives_each_answer_its_own_lists() {
     // A figure that reads no list has an empty vector, whichever it is asked after.
     let (k, z) = (w.cellref(KNOB, &[]), w.cellref(BETWEEN, &between(FROM, TO)));
     let answers = e.whatif_many(&[z, k], Some(&asof()), &o).unwrap();
-    assert!(answers[1].as_ref().unwrap().not_reached.is_empty(), "a figure that reads no list says nothing");
+    assert!(answers[1].as_ref().unwrap().lists_missed.is_empty(), "a figure that reads no list says nothing");
     // Two figures over one shared computed cell that read the list: both are told.
     let (sa, sb) = (w.cellref(SH_A, &[]), w.cellref(SH_B, &[]));
     for cells in [vec![sa.clone(), sb.clone()], vec![sb, sa]] {
@@ -314,21 +314,21 @@ fn n_nothing_to_say() {
     let e = w.engine();
     // n1: every list overridden (the figure reads only the one that is named).
     let o = Overrides::new().slice(all_list(&w), vec![r2(&w)], vec![]);
-    assert!(ask(&e, &w, ALL, &[], &o).not_reached.is_empty());
+    assert!(ask(&e, &w, ALL, &[], &o).lists_missed.is_empty());
     // n2: a value override of a recorded member is applied and says nothing.
     let o = Overrides::new().value(tref(&w, "2026-01-11", 1), num("5"));
     let a = ask(&e, &w, BETWEEN, &between(FROM, TO), &o);
     assert_eq!(val(&a), "5");
-    assert!(a.not_reached.is_empty(), "{:?}", a.not_reached);
+    assert!(a.lists_missed.is_empty(), "{:?}", a.lists_missed);
     // n3: a cell of another function (or of a function with another hash) is no member of the list.
     let other = w.cellref(OTHERF, &[("day", date("2026-02-15")), ("id", num("2")), ("note", num("1"))]);
     let o = Overrides::new().value(other, num("40"));
-    assert!(ask(&e, &w, BETWEEN, &between(FROM, TO), &o).not_reached.is_empty());
+    assert!(ask(&e, &w, BETWEEN, &between(FROM, TO), &o).lists_missed.is_empty());
     // n4: a cell outside the range.
     let o = Overrides::new().value(r2(&w).0, r2(&w).1);
-    assert!(ask(&e, &w, BETWEEN, &between("2026-03-01", TO), &o).not_reached.is_empty());
+    assert!(ask(&e, &w, BETWEEN, &between("2026-03-01", TO), &o).lists_missed.is_empty());
     // n5: no overrides at all.
-    assert!(ask(&e, &w, BETWEEN, &between(FROM, TO), &Overrides::new()).not_reached.is_empty());
+    assert!(ask(&e, &w, BETWEEN, &between(FROM, TO), &Overrides::new()).lists_missed.is_empty());
 }
 
 // ------------------------------------------------------------------------------------------------------------------------ random
@@ -353,7 +353,7 @@ impl Rng {
 #[test]
 fn r_random_overrides_against_the_rule() {
     let seed: u64 = std::env::var("RN_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
-    eprintln!("whatif_not_reached: random: seed {seed}");
+    eprintln!("whatif_lists_missed: random: seed {seed}");
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let w = world();
     let days = ["2026-01-11", "2026-02-15", "2026-03-01", "2026-06-30", "2026-12-31", "2025-12-31"];
@@ -389,9 +389,9 @@ fn r_random_overrides_against_the_rule() {
             .map(|g| taking(&w, g.0, g.1))
             .collect();
         not_added.sort_by_key(|c| c.id());
-        let got: Vec<Cell> = a.not_reached.iter().flat_map(|n| n.not_added.clone()).collect();
+        let got: Vec<Cell> = a.lists_missed.iter().flat_map(|n| n.not_added.clone()).collect();
         assert_eq!(got, not_added, "round {round}: [{from} .. {to}] with {given:?}");
-        assert!(a.not_reached.iter().all(|n| n.not_removed.is_empty()), "round {round}");
+        assert!(a.lists_missed.iter().all(|n| n.not_removed.is_empty()), "round {round}");
     }
 }
 

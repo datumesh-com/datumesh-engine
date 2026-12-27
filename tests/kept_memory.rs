@@ -5,14 +5,14 @@
 //! API ASSUMED (provisional names; two additions):
 //!
 //! ```text
-//! EngineBuilder::kept_bytes(self, bytes: usize) -> Self
+//! EngineBuilder::cache_bytes(self, bytes: usize) -> Self
 //!     // at most `bytes` of answers and kept lists, by the engine's own estimate, together with the existing
 //!     // entry count (memo_capacity); usize::MAX means no byte bound. Planner's default: 256 MB.
 //! MemoStats::bytes: usize
 //!     // the estimate, as `Engine::memo_stats()` reports it; never above the bound after a request returns.
 //! ```
 //!
-//! Not compiled yet: it needs both names. The comparison engine is built with `kept_bytes(usize::MAX)`.
+//! Not compiled yet: it needs both names. The comparison engine is built with `cache_bytes(usize::MAX)`.
 //! Written by the test writer; the scenarios of tests/kept_lists_support are reused (`world`, `totalk`).
 
 mod common;
@@ -55,7 +55,7 @@ fn grp(w: &World, g: i32) -> datumesh_core::CellRef {
 }
 
 fn bounded(bytes: usize) -> impl FnOnce(EngineBuilder) -> EngineBuilder {
-    move |b| b.kept_bytes(bytes)
+    move |b| b.cache_bytes(bytes)
 }
 
 /// The cells of one question number: a list reader and a computed-slice reader, alternately.
@@ -194,7 +194,7 @@ fn measure(name: &str, questions: i32, from: i32) -> (Vec<(i32, u64)>, usize) {
     (r, bytes.trim().parse().unwrap())
 }
 
-/// Why the margin: under `kept_bytes(16 MB)` what the engine keeps is at most 16 MB by its estimate, so from question
+/// Why the margin: under `cache_bytes(16 MB)` what the engine keeps is at most 16 MB by its estimate, so from question
 /// `from` on (kept data may still fill up) the process's anonymous memory can grow by about that much plus allocator
 /// slack and transient request memory, not more. The margin is 4 times the bound (64 MB), 8 times more than any
 /// noise seen in these tests' processes; a leak of the size experiments saw (about 1.9 MB a question) or even 26 kB

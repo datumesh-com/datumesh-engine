@@ -17,7 +17,7 @@
 //! March: only what must run, runs, all values against an oracle; c. an old member no longer wanted that would FAIL if it were run (a
 //! poisoned pointer): the answer is as with a fresh store and the counter of that member is 0; d. the same with an old member whose receipt is gone
 //! from the store; e. two levels of given lists; f. a member proved by equal value only: the figure above stands, and afterwards a change of
-//! the NEW input is seen; g. a pinned past asof, a what-if over it, and `check_figures` finding no difference after each case; h. a chain
+//! the NEW input is seen; g. a pinned past asof, a what-if over it, and `recheck` finding no difference after each case; h. a chain
 //! deeper than a small depth limit; i. value and receipt hash the same wherever the value is unchanged.
 
 mod common;
@@ -222,8 +222,8 @@ fn no_difference(w: &World, what: &str) {
         .flat_map(|code| (1..=MONTHS).map(move |m| (code, m)))
         .map(|(c, m)| w.cell(BALANCE, &[("code", n(c)), ("month", n(m))]))
         .collect();
-    for f in w.engine().check_figures(&cells, None).unwrap() {
-        assert!(!f.differs(), "{what}: check_figures finds a difference: {f:?}");
+    for f in w.engine().recheck(&cells, None).unwrap() {
+        assert!(!f.differs(), "{what}: recheck finds a difference: {f:?}");
     }
 }
 
@@ -415,7 +415,7 @@ fn f_a_member_proved_by_equal_value_leaves_the_figure_standing_and_a_later_chang
 
 // ------------------------------------------------------------------------------------------------------------------------ g
 
-/// g. A pinned past asof, a what-if over it (a member that depends on the override is evaluated, never proved), and check_figures.
+/// g. A pinned past asof, a what-if over it (a member that depends on the override is evaluated, never proved), and recheck.
 #[test]
 fn g_a_past_asof_and_a_whatif_over_it() {
     let (w, _log, truth) = held();

@@ -8,7 +8,7 @@
 //! Part H (first, written from a review by reading: they should FAIL on the tree they were written against) pins the
 //! hole in the second way. Parts A to G follow (differential: a told engine against a fresh engine).
 //!
-//! No new API beyond `kept_bytes` (tests/kept_memory.rs) and `memo_capacity`.
+//! No new API beyond `cache_bytes` (tests/kept_memory.rs) and `memo_capacity`.
 
 mod common;
 
@@ -313,8 +313,8 @@ fn h2_the_same_when_the_members_and_a1_were_dropped_for_room() {
     type Tweak = Box<dyn Fn(EngineBuilder) -> EngineBuilder>;
     let tweaks: Vec<(&str, Tweak)> = vec![
         ("memo_capacity 6", Box::new(|b: EngineBuilder| b.memo_capacity(6))),
-        ("kept_bytes 8 kB", Box::new(|b: EngineBuilder| b.kept_bytes(8 * 1024))),
-        ("kept_bytes 128 kB", Box::new(|b: EngineBuilder| b.kept_bytes(128 * 1024))),
+        ("cache_bytes 8 kB", Box::new(|b: EngineBuilder| b.cache_bytes(8 * 1024))),
+        ("cache_bytes 128 kB", Box::new(|b: EngineBuilder| b.cache_bytes(128 * 1024))),
     ];
     for (name, tweak) in &tweaks {
         for over in [Over::Direct, Over::Chain] {
@@ -913,7 +913,7 @@ fn e_a_reader_and_a_writer_over_a_worked_out_list() {
     }
 }
 
-/// f. A small `kept_bytes`, chains of three cells (m1 -> m2 -> m3 -> a stored cell): an answer dropped for room must not
+/// f. A small `cache_bytes`, chains of three cells (m1 -> m2 -> m3 -> a stored cell): an answer dropped for room must not
 ///    cut the way from a stored cell to the answers above it. The engine is told of each write (the dependents index), no
 ///    clear.
 ///
@@ -922,7 +922,7 @@ fn e_a_reader_and_a_writer_over_a_worked_out_list() {
 fn f_a_small_bound_does_not_cut_the_way_from_a_stored_cell_to_the_answers_above() {
     for bytes in [1_500usize, 3_000, 6_000, 12_000, 40_000] {
         let (wa, wb) = pair();
-        let mut d = Diff::new(&wa, &wb, true, |b| b.kept_bytes(bytes));
+        let mut d = Diff::new(&wa, &wb, true, |b| b.cache_bytes(bytes));
         for round in 0..10usize {
             let n = 1 + round % R;
             for m in 1..=R {

@@ -503,8 +503,8 @@ fn list_world(accounts: i64) -> World {
 }
 
 /// 5. Members of a proved list are not opened again: a change that touches no member (row 61, which none reads) puts the accounts in doubt;
-///    proving them opens the list's receipts once, not once for each account. The engine's memory for receipts is a quarter of `kept_bytes`, so
-///    `kept_bytes(2048)` makes it small (and `memo_capacity(0)` keeps the answers out); the reading is of `FROM receipts` statements.
+///    proving them opens the list's receipts once, not once for each account. The engine's memory for receipts is a quarter of `cache_bytes`, so
+///    `cache_bytes(2048)` makes it small (and `memo_capacity(0)` keeps the answers out); the reading is of `FROM receipts` statements.
 #[test]
 fn p5_the_members_of_a_proved_list_are_opened_once_not_once_for_each_account() {
     let two = p5_receipt_reads(2);
@@ -535,7 +535,7 @@ fn p5_receipt_reads(accounts: i64) -> usize {
             .clock(Arc::new(w.clock.clone()))
             .runtime(Arc::new(SharedNative(w.native.clone())))
             .memo_capacity(0)
-            .kept_bytes(2048)
+            .cache_bytes(2048)
             .build()
             .unwrap(),
     );

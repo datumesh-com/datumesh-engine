@@ -1,13 +1,13 @@
-//! Engine, `Engine::check_figures(&self, cells: &[Cell], asof: Option<&str>) -> Result<Vec<CheckedFigure>, EngineError>` (BRIEF-check-figures.md,
+//! Engine, `Engine::recheck(&self, cells: &[Cell], asof: Option<&str>) -> Result<Vec<Rechecked>, EngineError>` (BRIEF-check-figures.md,
 //! call 8 and the engine's side of cases 1 to 5; track 1, 25 Dec; test writer's; written before the source; names provisional; not compiled or
-//! run). One `CheckedFigure { cell, today, anew, lowest: Option<Box<CheckedFigure>> }` for each cell in the order given. `today` is what a new
-//! process would give (held figures, checks and all, writing nothing), `anew` what is worked out from the recorded cells and definitions alone: no
+//! run). One `Rechecked { cell, today, recalculated, starts_at: Option<Box<Rechecked>> }` for each cell in the order given. `today` is what a new
+//! process would give (held figures, checks and all, writing nothing), `recalculated` what is worked out from the recorded cells and definitions alone: no
 //! held figure, check, mark or memory at any depth. `Outcome` is `Value(Scalar)`, `None(Option<Fault>)` or `Refused(EngineError)`; `differs()`
 //! says whether both are known and unequal; a `Refused` on either side is never a difference.
 //!
 //! 1. a good home (many shapes) after the figures were held, and after inputs changed with nobody asking again: no difference;
 //! 2. a home spoiled by hand (a receipt signed with a wrong value for a computed cell, put in with a good check): `get` gives the wrong value;
-//!    the call names it with both values, and a figure made from it is named too, with `lowest` the spoiled one;
+//!    the call names it with both values, and a figure made from it is named too, with `starts_at` the spoiled one;
 //! 3. the fault of 0.7.1, its store state written by hand: a figure kept over the move of `a` whose check names only the old functions
 //!    (a home made by 0.7.1: its check has the old mark and is not trusted: `get` is right, no difference); the same row with a good mark: `get`
 //!    is wrong and the call names it. (The home really made by the published 0.7.1 is the local file's;)
@@ -17,15 +17,15 @@
 //!    as-of;
 //! 8. an engine whose memo holds old values (an input changed beneath it, the engine not told): both halves give the new value.
 //!
-//! Left out, said plainly: the anew half's statements ("no statement on `computed_versions` or `computed_checks`") cannot be counted through the
-//! call as given, since the `today` half reads those tables in the same call; a way to ask the anew half alone would let a wire count show it.
+//! Left out, said plainly: the recalculated half's statements ("no statement on `computed_versions` or `computed_checks`") cannot be counted through the
+//! call as given, since the `today` half reads those tables in the same call; a way to ask the recalculated half alone would let a wire count show it.
 //! The two levels above an `otherwise` (case 3) is not repeated here; k15 of kept_figure_new_input.rs holds the shape.
 
 mod common;
 
 use common::*;
 use datumesh_core::{Cell, ReceiptBuilder};
-use datumesh_engine::{CheckedFigure, Clock, Engine, EngineError, Outcome};
+use datumesh_engine::{Clock, Engine, EngineError, Outcome, Rechecked};
 use datumesh_store::Lineage;
 
 const ROW: &str = "rates.example.org/row";
@@ -187,10 +187,10 @@ fn value_of(w: &World, c: &Cell) -> String {
     }
 }
 
-fn differs(figs: &[CheckedFigure]) -> Vec<String> {
+fn differs(figs: &[Rechecked]) -> Vec<String> {
     figs.iter()
         .filter(|f| f.differs())
-        .map(|f| format!("{}: today {:?}, anew {:?}", f.cell.id(), f.today, f.anew))
+        .map(|f| format!("{}: today {:?}, recalculated {:?}", f.cell.id(), f.today, f.recalculated))
         .collect()
 }
 
@@ -211,7 +211,7 @@ fn c1_a_good_home_has_no_difference() {
     let cells = good_home(&w);
     hold(&w, &cells);
     let e = w.engine();
-    let figs = e.check_figures(&cells, None).unwrap();
+    let figs = e.recheck(&cells, None).unwrap();
     assert_eq!(figs.len(), cells.len(), "one for each cell, in the order given");
     for (f, c) in figs.iter().zip(&cells) {
         assert_eq!(&f.cell, c, "in the order given");
@@ -221,11 +221,11 @@ fn c1_a_good_home_has_no_difference() {
     w.publish(&w.cell(ROW, &[("a", num("2"))]), "50", &t(11, 0));
     put(&w, SC, "kc", "99", &t(11, 1));
     put(&w, SA, "ka", "2", &t(11, 2));
-    let figs = w.engine().check_figures(&cells, None).unwrap();
+    let figs = w.engine().recheck(&cells, None).unwrap();
     assert_eq!(differs(&figs), Vec::<String>::new(), "after inputs changed and nobody asked again");
     let top = figs.iter().find(|f| f.cell == fig(&w, TOP, None)).unwrap();
     assert_eq!(
-        (text(&top.today), text(&top.anew)),
+        (text(&top.today), text(&top.recalculated)),
         ("99".to_string(), "99".to_string()),
         "today is worked out again, not the held 10"
     );
@@ -288,17 +288,17 @@ fn spoiled_home() -> (World, Cell, Cell) {
 }
 
 /// 2. Spoiled by hand: a receipt with a wrong value for f(5) put in with a good check. `get` is wrong; the call names it, and g(5), made from
-///    it, with `lowest` the spoiled one.
+///    it, with `starts_at` the spoiled one.
 #[test]
-fn c2_a_home_spoiled_by_hand_is_named_with_the_lowest() {
+fn c2_a_home_spoiled_by_hand_is_named_with_starts_at() {
     let (w, c5, g5) = spoiled_home();
-    let figs = w.engine().check_figures(&[c5.clone(), g5.clone(), fig(&w, F, Some(1))], None).unwrap();
+    let figs = w.engine().recheck(&[c5.clone(), g5.clone(), fig(&w, F, Some(1))], None).unwrap();
     let (f5, g5f, f1) = (&figs[0], &figs[1], &figs[2]);
     assert!(f5.differs(), "the spoiled figure is named: {f5:?}");
-    assert_eq!((text(&f5.today), text(&f5.anew)), ("999".to_string(), "10".to_string()), "both values");
+    assert_eq!((text(&f5.today), text(&f5.recalculated)), ("999".to_string(), "10".to_string()), "both values");
     assert!(g5f.differs(), "the figure made from it is named too: {g5f:?}");
-    assert_eq!((text(&g5f.today), text(&g5f.anew)), ("1000".to_string(), "11".to_string()));
-    assert_eq!(g5f.lowest.as_ref().map(|l| l.cell.clone()), Some(c5), "`lowest` is the spoiled one");
+    assert_eq!((text(&g5f.today), text(&g5f.recalculated)), ("1000".to_string(), "11".to_string()));
+    assert_eq!(g5f.starts_at.as_ref().map(|l| l.cell.clone()), Some(c5), "`starts_at` is the spoiled one");
     assert!(!f1.differs(), "and an untouched figure is not named");
 }
 
@@ -359,7 +359,7 @@ fn c3a_the_check_of_an_old_home_is_not_trusted_and_nothing_differs() {
     let top = kept_over_the_move(&w);
     w.db().client().batch_execute("UPDATE computed_checks SET mark = ''").unwrap();
     assert_eq!(value_of(&w, &top), "99", "get walks the version and works it out again");
-    let figs = w.engine().check_figures(&[top], None).unwrap();
+    let figs = w.engine().recheck(&[top], None).unwrap();
     assert_eq!(differs(&figs), Vec::<String>::new());
 }
 
@@ -369,9 +369,9 @@ fn c3b_a_good_mark_on_the_old_row_is_named() {
     let w = world();
     let top = kept_over_the_move(&w);
     assert_eq!(value_of(&w, &top), "10", "setup: with a good mark get is wrong, as 0.7.1's was");
-    let figs = w.engine().check_figures(&[top], None).unwrap();
+    let figs = w.engine().recheck(&[top], None).unwrap();
     assert!(figs[0].differs(), "{:?}", figs[0]);
-    assert_eq!((text(&figs[0].today), text(&figs[0].anew)), ("10".to_string(), "99".to_string()));
+    assert_eq!((text(&figs[0].today), text(&figs[0].recalculated)), ("10".to_string(), "99".to_string()));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------- 4
@@ -403,11 +403,11 @@ fn c4_it_writes_nothing_and_two_calls_agree() {
     hold(&w, &cells);
     cells.push(top);
     let before = snapshot(&w);
-    let first = w.engine().check_figures(&cells, None).unwrap();
+    let first = w.engine().recheck(&cells, None).unwrap();
     assert!(!differs(&first).is_empty(), "setup: a difference is there");
     let after = snapshot(&w);
     assert_eq!(before, after, "every table's rows and the checks' columns, before and after, with a difference");
-    let second = w.engine().check_figures(&cells, None).unwrap();
+    let second = w.engine().recheck(&cells, None).unwrap();
     assert_eq!(format!("{first:?}"), format!("{second:?}"), "two calls give the same");
     assert_eq!(snapshot(&w), before);
 }
@@ -425,12 +425,12 @@ fn c5_what_cannot_be_compared_is_not_a_difference() {
     hold(&w, &[heavy.clone(), own.clone()]);
     // Over the limit: an engine with a small fuel works the heavy figure out anew and cannot; today it is held.
     let small = w.engine_with(|b| b.fuel(100));
-    let figs = small.check_figures(std::slice::from_ref(&heavy), None).unwrap();
-    eprintln!("check_figures: over the limit: {:?}", figs[0]);
+    let figs = small.recheck(std::slice::from_ref(&heavy), None).unwrap();
+    eprintln!("recheck: over the limit: {:?}", figs[0]);
     assert!(!figs[0].differs(), "over the limit is not a difference");
     // A function that reads its own as-of.
-    let figs = w.engine().check_figures(std::slice::from_ref(&own), None).unwrap();
-    eprintln!("check_figures: own as-of: {:?}", figs[0]);
+    let figs = w.engine().recheck(std::slice::from_ref(&own), None).unwrap();
+    eprintln!("recheck: own as-of: {:?}", figs[0]);
     assert!(!figs[0].differs(), "a function that reads its own as-of is not a difference");
     // A permission gone: f(1) over a restricted leaf, declared, then the declaration vanishes.
     let v = world();
@@ -439,11 +439,11 @@ fn c5_what_cannot_be_compared_is_not_a_difference() {
     let f1 = fig(&v, F, Some(1));
     hold(&v, std::slice::from_ref(&f1));
     v.declare(CALC, r#"{"calc.example.net/unused":[{"licence":"https://rates.example.org/licences/restricted","valid_from":"2020-01-01T00:00:00.000000Z"}]}"#);
-    let figs = v.engine().check_figures(&[f1], None).unwrap();
-    eprintln!("check_figures: permission gone: {:?}", figs[0]);
+    let figs = v.engine().recheck(&[f1], None).unwrap();
+    eprintln!("recheck: permission gone: {:?}", figs[0]);
     assert!(!figs[0].differs(), "a permission gone is not a difference");
     assert!(
-        matches!(figs[0].anew, Outcome::Refused(EngineError::Unlicensed { .. }))
+        matches!(figs[0].recalculated, Outcome::Refused(EngineError::Unlicensed { .. }))
             || matches!(figs[0].today, Outcome::Refused(_)),
         "{:?}",
         figs[0]
@@ -475,21 +475,21 @@ fn c8_a_memo_filled_with_old_values_changes_nothing() {
     put(&w, SC, "kc", "99", &t(11, 1));
     put(&w, SA, "ka", "2", &t(11, 2));
     w.publish(&w.cell(ROW, &[("a", num("3"))]), "70", &t(11, 3));
-    let figs = e.check_figures(&cells, None).unwrap();
+    let figs = e.recheck(&cells, None).unwrap();
     assert_eq!(differs(&figs), Vec::<String>::new(), "the old memo is not what either half gives");
     let top = figs.iter().find(|f| f.cell == fig(&w, TOP, None)).unwrap();
-    assert_eq!((text(&top.today), text(&top.anew)), ("99".to_string(), "99".to_string()));
+    assert_eq!((text(&top.today), text(&top.recalculated)), ("99".to_string(), "99".to_string()));
     let f3 = figs.iter().find(|f| f.cell == fig(&w, F, Some(3))).unwrap();
-    assert_eq!((text(&f3.today), text(&f3.anew)), ("140".to_string(), "140".to_string()));
+    assert_eq!((text(&f3.today), text(&f3.recalculated)), ("140".to_string(), "140".to_string()));
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------- the anew half alone
+// ---------------------------------------------------------------------------------------------------------------------------- the recalculated half alone
 
-/// `Engine::check_figures_anew_only(&Cell, asof: &str) -> Result<Outcome, EngineError>` (native-test): the second way asked alone. With every
+/// `Engine::recheck_recalculated_only(&Cell, asof: &str) -> Result<Outcome, EngineError>` (native-test): the second way asked alone. With every
 /// figure held at every depth (an `if`, a list of worked-out cells, a chain), no statement of the call names `computed_versions`,
 /// `computed_checks`, `member_sets`, `manifest`, `edges` or `slice_edges`: the promise the whole command rests on.
 #[test]
-fn c9_the_anew_half_alone_never_touches_what_is_held() {
+fn c9_the_recalculated_half_alone_never_touches_what_is_held() {
     let w = world();
     let cells = good_home(&w);
     hold(&w, &cells);
@@ -506,8 +506,8 @@ fn c9_the_anew_half_alone_never_touches_what_is_held() {
     let asof = w.clock.now();
     wire.take();
     for c in &cells {
-        let o = e.check_figures_anew_only(c, &asof).unwrap_or_else(|err| panic!("{}: {err:?}", c.id()));
-        assert!(matches!(o, Outcome::Value(_)), "{} anew: {o:?}", c.id());
+        let o = e.recheck_recalculated_only(c, &asof).unwrap_or_else(|err| panic!("{}: {err:?}", c.id()));
+        assert!(matches!(o, Outcome::Value(_)), "{} recalculated: {o:?}", c.id());
     }
     let sql = wire.take();
     for table in ["computed_versions", "computed_checks", "member_sets", "manifest", "edges", "slice_edges"] {
@@ -523,12 +523,12 @@ fn c9_the_anew_half_alone_never_touches_what_is_held() {
 
 /// The same call on the spoiled f(5) and on g(5): 10 and 11.
 #[test]
-fn c9b_the_anew_half_alone_on_a_spoiled_home_gives_the_right_values() {
+fn c9b_the_recalculated_half_alone_on_a_spoiled_home_gives_the_right_values() {
     let (w, c5, g5) = spoiled_home();
     let asof = w.clock.now();
     let e = w.engine();
-    assert_eq!(text(&e.check_figures_anew_only(&c5, &asof).unwrap()), "10");
-    assert_eq!(text(&e.check_figures_anew_only(&g5, &asof).unwrap()), "11");
+    assert_eq!(text(&e.recheck_recalculated_only(&c5, &asof).unwrap()), "10");
+    assert_eq!(text(&e.recheck_recalculated_only(&g5, &asof).unwrap()), "11");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------- the fault two above an otherwise
@@ -567,11 +567,11 @@ fn plant(
 /// the fault written by hand: the checks of p and q name only b (e faulted when p was made, and a fault leaves no trace), their marks are good.
 /// What the real programs did (0.7.1 and the second build): d and p asked directly are RIGHT (p's held version is trusted only if its input d
 /// is held too, and a figure that caught a fault is never held, so p is worked out again); only q stays wrong (its input p is held with a
-/// check that looks good). So the call names q (today 10, anew 5) and not p or d, and `lowest` of q is None: nothing below q is served wrong,
+/// check that looks good). So the call names q (today 10, recalculated 5) and not p or d, and `starts_at` of q is None: nothing below q is served wrong,
 /// the fault is in q's own held version. To keep "the lowest is not the top one" for this kind of fault, r above q is planted the same way:
-/// r differs and `r.lowest` is q.
+/// r differs and `r.starts_at` is q.
 #[test]
-fn c10_a_fault_two_levels_above_an_otherwise_is_named_with_the_lowest_that_differs() {
+fn c10_a_fault_two_levels_above_an_otherwise_is_named_with_the_starts_at_that_differs() {
     let w = world();
     put(&w, SA, "ka", "0", &t(10, 1));
     put(&w, SB, "kb", "10", &t(10, 2));
@@ -610,20 +610,20 @@ fn c10_a_fault_two_levels_above_an_otherwise_is_named_with_the_lowest_that_diffe
     let hq = plant(&w, &q, "10", vec![hp], &rd, &b_only);
     plant(&w, &r, "10", vec![hq], &rd, &b_only);
     assert_eq!(value_of(&w, &q), "10", "setup: with a good mark get of q is wrong");
-    let figs = w.engine().check_figures(&[r.clone(), q.clone(), p.clone(), d.clone()], None).unwrap();
+    let figs = w.engine().recheck(&[r.clone(), q.clone(), p.clone(), d.clone()], None).unwrap();
     assert!(figs[0].differs(), "r is named: {:?}", figs[0]);
     assert!(figs[1].differs(), "q is named: {:?}", figs[1]);
-    assert_eq!((text(&figs[1].today), text(&figs[1].anew)), ("10".to_string(), "5".to_string()));
+    assert_eq!((text(&figs[1].today), text(&figs[1].recalculated)), ("10".to_string(), "5".to_string()));
     assert!(!figs[2].differs(), "p is not: {:?}", figs[2]);
     assert!(!figs[3].differs(), "d is not: {:?}", figs[3]);
-    assert!(figs[1].lowest.is_none(), "nothing below q is served wrong: {:?}", figs[1].lowest);
-    assert_eq!(figs[0].lowest.as_ref().map(|l| l.cell.clone()), Some(q.clone()), "`lowest` of r is q");
+    assert!(figs[1].starts_at.is_none(), "nothing below q is served wrong: {:?}", figs[1].starts_at);
+    assert_eq!(figs[0].starts_at.as_ref().map(|l| l.cell.clone()), Some(q.clone()), "`starts_at` of r is q");
     // The story's end. These two WRITE (p is worked out again and its new version is stored), so they come after the call, which writes
     // nothing: p, asked directly, is right (its input d is not held), and so is d.
     assert_eq!(value_of(&w, &p), "5", "p, asked directly, is right: its input d is not held");
     assert_eq!(value_of(&w, &d), "5", "and so is d");
     // By the engine's author's reading, not asserted: q asked directly is now 5, since p was asked.
-    eprintln!("check_figures: c10: q asked directly after p: {}", value_of(&w, &q));
+    eprintln!("recheck: c10: q asked directly after p: {}", value_of(&w, &q));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------- 11
@@ -660,21 +660,25 @@ fn c11_a_figure_worked_out_anew_over_the_limit_is_asked_again_and_then_refused()
     assert!(made, "setup: the chain is made in a few questions");
     let checker_engine = || w.engine_with(|b| b.fuel(SMALL_FUEL));
     // (a) the last link alone.
-    let figs = checker_engine().check_figures(std::slice::from_ref(&last), None).unwrap();
-    eprintln!("check_figures: c11a: {:?}", figs[0]);
+    let figs = checker_engine().recheck(std::slice::from_ref(&last), None).unwrap();
+    eprintln!("recheck: c11a: {:?}", figs[0]);
     assert!(!figs[0].differs(), "(a) no difference: {:?}", figs[0]);
-    assert!(matches!(figs[0].anew, Outcome::Value(_)), "(a) compared, not refused: {:?}", figs[0].anew);
+    assert!(matches!(figs[0].recalculated, Outcome::Value(_)), "(a) compared, not refused: {:?}", figs[0].recalculated);
     // (b) the checker over all links, from the last to the first.
     w.reset_calls();
     let ce = checker_engine();
-    let mut fc = ce.figure_checker(None).unwrap();
+    let mut fc = ce.rechecker(None).unwrap();
     for n in (1..=LINKS).rev() {
         let f = fc.check(&link(&w, n)).unwrap_or_else(|e| panic!("link {n}: {e:?}"));
         assert!(!f.differs(), "(b) link {n}: {f:?}");
-        assert!(matches!(f.anew, Outcome::Value(_)), "(b) link {n} compared, not refused: {:?}", f.anew);
+        assert!(
+            matches!(f.recalculated, Outcome::Value(_)),
+            "(b) link {n} compared, not refused: {:?}",
+            f.recalculated
+        );
     }
     let (links, movements) = (w.calls(LK), w.calls(MV));
-    eprintln!("check_figures: c11b: calls: links {links}, movements {movements}");
+    eprintln!("recheck: c11b: calls: links {links}, movements {movements}");
     // Three runs for each link (it waits for the link below and for its movement: 120), and after each stop the chain is walked down again to
     // the last finished link (about 70 in all): 193 calls were seen for 40 links. The movements (44 for 40) show nothing is worked out twice.
     assert!(
@@ -692,18 +696,22 @@ fn c11_a_figure_worked_out_anew_over_the_limit_is_asked_again_and_then_refused()
         big_engine.get(&r, None).unwrap();
     }
     w.reset_calls();
-    let figs = checker_engine().check_figures(&[chainb, bigf], None).unwrap();
+    let figs = checker_engine().recheck(&[chainb, bigf], None).unwrap();
     for f in &figs {
-        eprintln!("check_figures: c11c: {f:?}");
+        eprintln!("recheck: c11c: {f:?}");
         assert!(!f.differs(), "(c) never a difference: {f:?}");
-        assert!(matches!(f.anew, Outcome::Refused(_)), "(c) refused as over the limit: {:?}", f.anew);
+        assert!(matches!(f.recalculated, Outcome::Refused(_)), "(c) refused as over the limit: {:?}", f.recalculated);
     }
     assert!(w.calls(BIGF) <= 4, "(c) one figure over the fuel alone: at most two tries: {} calls", w.calls(BIGF));
     assert!(w.calls(CHAINB) <= 2 * (LINKS + 5), "(c) no endless loop: {} calls of the chain", w.calls(CHAINB));
     // (d) a chain that needs more than ten times the fuel: refused, not endless.
     let tiny = w.engine_with(|b| b.fuel(300));
-    let figs = tiny.check_figures(&[last], None).unwrap();
-    eprintln!("check_figures: c11d: {:?}", figs[0]);
+    let figs = tiny.recheck(&[last], None).unwrap();
+    eprintln!("recheck: c11d: {:?}", figs[0]);
     assert!(!figs[0].differs(), "(d) {:?}", figs[0]);
-    assert!(matches!(figs[0].anew, Outcome::Refused(_)), "(d) refused, not endless: {:?}", figs[0].anew);
+    assert!(
+        matches!(figs[0].recalculated, Outcome::Refused(_)),
+        "(d) refused, not endless: {:?}",
+        figs[0].recalculated
+    );
 }

@@ -180,8 +180,8 @@ fn an_unbounded_recursion_is_stopped_by_its_fuel_and_work_limits() {
     assert_eq!(w.db().count("receipts"), 0, "nothing stored");
 }
 
-// Two tests of one chain, because the engine keeps answers under a limit in bytes (`kept_bytes`, 256 MB by default) as well as
-// under the depth limit: this one lifts the byte limit (`kept_bytes(usize::MAX)`), so it measures the depth and the stack alone
+// Two tests of one chain, because the engine keeps answers under a limit in bytes (`cache_bytes`, 256 MB by default) as well as
+// under the depth limit: this one lifts the byte limit (`cache_bytes(usize::MAX)`), so it measures the depth and the stack alone
 // and the memo holds every link (`memo_stats().entries`); its twin below keeps the default byte limit, where the memo may let
 // go of answers while the request runs, and checks the answers and what is stored, not what the memo holds.
 #[test]
@@ -191,7 +191,7 @@ fn a_100000_deep_chain_runs_on_a_2_mib_stack_under_a_raised_limit() {
         let started = std::time::Instant::now();
         let mut w = World::new();
         chain_world(&mut w);
-        let e = w.engine_with(|b| b.depth_limit(100_001).kept_bytes(usize::MAX));
+        let e = w.engine_with(|b| b.depth_limit(100_001).cache_bytes(usize::MAX));
         let r = w.cellref(CHAIN, &[("n", num("100000"))]);
         let a = e.get(&r, None).unwrap();
         // Memoised: again at once, and every link is a cell.

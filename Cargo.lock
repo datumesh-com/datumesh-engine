@@ -177,7 +177,7 @@ dependencies = [
 [[package]]
 name = "datumesh-store"
 version = "0.8.3"
-source = "git+https://github.com/datumesh-com/datumesh-store?rev=61a04b5303d6d13f82b0294a7106ed1787039b8b#61a04b5303d6d13f82b0294a7106ed1787039b8b"
+source = "git+https://github.com/datumesh-com/datumesh-store?rev=3c1560a42fd35c5fb1b6d32a5ad66cc43e82b8d5#3c1560a42fd35c5fb1b6d32a5ad66cc43e82b8d5"
 dependencies = [
  "datumesh-core",
  "postgres",

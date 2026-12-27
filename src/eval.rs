@@ -1822,6 +1822,24 @@ impl<'e> Req<'e> {
         Ok(())
     }
 
+    /// Writes the checks of stored versions that have none, or one the store no longer trusts, once each: the version is there
+    /// with the same receipt, so only its check is written. As with [`Req::write_moves`], a request that ends in an error
+    /// writes them too: else a figure over the limit, asked again after its checks became void, would never get further.
+    pub(crate) fn write_backfill(&mut self) -> Result<(), EngineError> {
+        let backfill = std::mem::take(&mut self.backfill);
+        for chunk in backfill.chunks(VERSIONS_AT_ONCE) {
+            let items: Vec<datumesh_store::ComputedWrite<'_>> = chunk
+                .iter()
+                .map(|b| {
+                    let (lineage, born, born_asof) = &b.check;
+                    datumesh_store::ComputedWrite::new(&b.cell_id, &b.tx, &b.hash, lineage, (*born, born_asof))
+                })
+                .collect();
+            self.eng.store.put_computed_many(&items).map_err(|e| StoreError::new("put_check_if_absent", e))?;
+        }
+        Ok(())
+    }
+
     /// The lineage check written with a new computed version of frame `f` (none for a dependent
     /// function, a scenario, a lineage not known, or a frame with no horizon).
     fn check_for(
@@ -3552,19 +3570,7 @@ impl<'e> Req<'e> {
                 }
             }
         }
-        // The checks of stored versions that have none, or one the store no longer trusts, once each: the version is there
-        // with the same receipt, so only its check is written.
-        let backfill = std::mem::take(&mut self.backfill);
-        for chunk in backfill.chunks(VERSIONS_AT_ONCE) {
-            let items: Vec<datumesh_store::ComputedWrite<'_>> = chunk
-                .iter()
-                .map(|b| {
-                    let (lineage, born, born_asof) = &b.check;
-                    datumesh_store::ComputedWrite::new(&b.cell_id, &b.tx, &b.hash, lineage, (*born, born_asof))
-                })
-                .collect();
-            self.eng.store.put_computed_many(&items).map_err(|e| StoreError::new("put_check_if_absent", e))?;
-        }
+        self.write_backfill()?;
         self.written = self.fresh.len();
         self.fresh.clear();
         self.slice_reads.clear();

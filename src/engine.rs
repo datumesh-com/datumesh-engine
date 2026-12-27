@@ -632,8 +632,8 @@ impl Engine {
         })();
         // A question that ended in an error still moves the checks it had proved: asked again, it goes on from there.
         if result.is_err() {
-            if let Err(e) = req.write_moves() {
-                tracing::warn!(target: "datumesh_engine", error = %e, "the checks the question had proved are not moved");
+            if let Err(e) = req.write_moves().and_then(|()| req.write_backfill()) {
+                tracing::warn!(target: "datumesh_engine", error = %e, "the checks the question had proved are not written");
             }
         }
         // Stopped at the limit: what was finished is kept, when the engine keeps it, and the error stands.

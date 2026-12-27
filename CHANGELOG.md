@@ -5,7 +5,8 @@ All notable changes to `datumesh-engine`.
 ## Unreleased
 
 **The checks of figures proved again are written together**, up to 256 in a transaction, instead of a commit for each, also when the
-question ends in an error (requires the next datumesh-store). A list that several figures of a question read is proved once in it.
+question ends in an error (requires the next datumesh-store). So are the checks of figures whose old check the
+store no longer trusts: a figure over the limit, built in parts, gets through after an update by being asked again. A list that several figures of a question read is proved once in it.
 
 **What a stopped question kept counts the held figures it had to evaluate again** ([`kept_at_limit`]): a figure whose inputs changed and
 whose value came out the same, or whose check the store no longer trusts, keeps its receipt, and only its check is written. The next

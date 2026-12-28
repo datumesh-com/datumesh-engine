@@ -50,10 +50,13 @@ impl<'a> From<&'a ScenarioAnswer> for Figure<'a> {
 
 /// Another mesh, for its cells on a figure's way whose checks this one does not know (SPEC 16.10). Provisional.
 pub trait Elsewhere {
-    /// Whether the checks of the cells of the function `fn_name` with the hash `fn_hash` are another mesh's to say. Its
-    /// cells are then asked for with [`checks`](Elsewhere::checks), and nothing below them is looked at. Asked once for each
-    /// function, whether or not the figure passes it. It must not ask this engine.
-    fn says(&self, fn_name: &str, fn_hash: &str) -> bool;
+    /// Whether the checks of the cells of the function `fn_name` with the hash `fn_hash`, read as of `at`, are another
+    /// mesh's to say: by what its class meant at that instant, whatever it means now. Its cells of that instant are then
+    /// asked for with [`checks`](Elsewhere::checks), and nothing below them is looked at. When in doubt, yes.
+    ///
+    /// Asked once for each function and instant: as of the figure's own instant whether or not the figure passes it, and as
+    /// of an earlier one (`asof(c, T)`) when it does. While no evaluation waits.
+    fn says(&self, fn_name: &str, fn_hash: &str, at: &str) -> bool;
 
     /// What that mesh says of `cell` as of `asof`, less what this reader may not be told; `None` when it is not known: the
     /// cell's function then counts as one `not_checked`. Asked at most once for each cell, while no evaluation waits.
@@ -207,12 +210,12 @@ impl<'e> Classes<'e> {
 /// The functions a figure can reach, as far as they matter to its checks.
 #[derive(Default)]
 struct Functions {
-    /// Those with a check at some time, or whose checks are another mesh's to say, by name.
+    /// Those with a check at some time, or whose checks are or may be another mesh's to say, by name.
     here: HashSet<String>,
     /// Those that read such a one, at any depth.
     below: Arc<HashSet<String>>,
-    /// Whether another mesh says it, by name and hash.
-    elsewhere: HashMap<(String, String), bool>,
+    /// Whether another mesh says it, by name, hash and instant.
+    elsewhere: HashMap<(String, String, String), bool>,
 }
 
 impl Functions {
@@ -221,10 +224,18 @@ impl Functions {
         self.here.contains(name) || self.below.contains(name)
     }
 
-    fn elsewhere(&mut self, name: &str, hash: &str, ask: &ChecksRequest<'_>) -> bool {
+    fn elsewhere(&mut self, name: &str, hash: &str, at: &str, ask: &ChecksRequest<'_>) -> bool {
         let Some(other) = ask.elsewhere else { return false };
-        let key = (name.to_string(), hash.to_string());
-        *self.elsewhere.entry(key).or_insert_with(|| other.says(name, hash))
+        let key = (name.to_string(), hash.to_string(), at.to_string());
+        *self.elsewhere.entry(key).or_insert_with(|| other.says(name, hash, at))
+    }
+
+    /// What was said, when it was asked.
+    fn said_elsewhere(&self, name: &str, hash: &str, at: &str, ask: &ChecksRequest<'_>) -> Option<bool> {
+        match ask.elsewhere {
+            None => Some(false),
+            Some(_) => self.elsewhere.get(&(name.to_string(), hash.to_string(), at.to_string())).copied(),
+        }
     }
 }
 
@@ -237,6 +248,18 @@ struct Node {
     counts: bool,
     /// Whether it was looked at, and is not another mesh's to speak of.
     here: bool,
+}
+
+/// How far a walk has come.
+#[derive(Default)]
+struct Walking {
+    /// The place of each cell in `nodes`, by id and instant.
+    places: HashMap<(String, String), usize>,
+    nodes: Vec<Node>,
+    todo: Vec<usize>,
+    /// Those of which it was not asked yet whether they are another mesh's: the walk goes on from them.
+    waiting: Vec<usize>,
+    left: u64,
 }
 
 /// What a walk found.
@@ -378,13 +401,36 @@ impl Engine {
             return Ok((Checks::default(), true));
         }
         let lock = || alone.then(|| self.evaluator.lock().unwrap_or_else(|p| p.into_inner()));
-        let walked = {
-            let _single = lock();
-            req.begin_walk(functions.below.clone(), Budget::with_work(u64::MAX, self.work_limit));
-            let walked = self.walk(req, roots, asof, ask, &mut classes, &mut functions);
-            req.end_walk();
-            walked?
+        let mut walked = Walked::default();
+        let mut way = Walking { left: ask.limit, ..Walking::default() };
+        for (root, at) in roots {
+            let place = (root.id(), at.clone());
+            if way.places.contains_key(&place) {
+                continue;
+            }
+            way.places.insert(place.clone(), way.nodes.len());
+            way.nodes.push(Node { id: place.0, cell: root.clone(), at: place.1, counts: true, here: false });
+        }
+        way.todo = (0..way.nodes.len()).rev().collect();
+        req.begin_walk(functions.below.clone(), Budget::with_work(u64::MAX, self.work_limit));
+        let ended = loop {
+            let gone = {
+                let _single = lock();
+                self.walk(req, &mut way, &mut walked, ask, &mut classes, &functions)
+            };
+            if gone.is_err() || way.waiting.is_empty() {
+                break gone;
+            }
+            // Read as of an instant not asked about yet: asked while no evaluation waits.
+            way.todo = std::mem::take(&mut way.waiting);
+            for n in &way.todo {
+                let node = &way.nodes[*n];
+                functions.elsewhere(&node.cell.function_name(), &node.cell.fn_hash, &node.at, ask);
+            }
         };
+        req.end_walk();
+        ended?;
+        self.checks_of(&way.nodes, asof, &mut classes, &mut walked)?;
         let mut out = Checks::default();
         out.unfinished = walked.unfinished;
         // What the caller is asked, it may ask others or this engine: no evaluation waits for it.
@@ -425,6 +471,11 @@ impl Engine {
     /// The functions that a figure whose way begins at `roots` can reach as of `asof`, by what their descriptors and bodies
     /// name: any function a name was ever bound to by then, since a cell may be read as of an earlier instant. `checked`
     /// are those with a check.
+    ///
+    /// Of other meshes' functions it is asked whether they say it as of `asof`, and nothing below those is looked for. But
+    /// where a body may read as of an earlier instant, which one is not known before it runs, and another mesh's class may
+    /// have had its check then: every function of another host then counts as one that may, and is looked below too, and the
+    /// walk asks about the instants it meets.
     fn functions_below(
         &self,
         roots: &[(Cell, String)],
@@ -433,7 +484,40 @@ impl Engine {
         ask: &ChecksRequest<'_>,
     ) -> Result<Functions, EngineError> {
         let mut out = Functions { here: checked, ..Functions::default() };
-        let mut readers: HashMap<String, Vec<String>> = HashMap::new();
+        let mut readers = HashMap::new();
+        let earlier = self.readers_of(roots, asof, Some(ask), &mut out, &mut readers)?;
+        if earlier && ask.elsewhere.is_some() {
+            readers.clear();
+            self.readers_of(roots, asof, None, &mut out, &mut readers)?;
+            let here = |name: &str| name.split('/').next() == Some(self.host.as_str());
+            let names = roots.iter().map(|(root, _)| root.function_name()).chain(readers.keys().cloned());
+            out.here.extend(names.filter(|n| !here(n)));
+        }
+        let mut below = HashSet::new();
+        let mut rise: Vec<&String> = readers.keys().filter(|n| out.here.contains(*n)).collect();
+        while let Some(name) = rise.pop() {
+            for reader in readers.get(name).into_iter().flatten() {
+                if below.insert(reader.clone()) {
+                    rise.push(reader);
+                }
+            }
+        }
+        out.below = Arc::new(below);
+        Ok(out)
+    }
+
+    /// Puts in `readers`, for each function name that can be reached from `roots` as of `asof`, the names that read it; and
+    /// gives whether a cell may be read as of an earlier instant. With `ask`, a function of which another mesh says it as of
+    /// `asof` is noted in `out`, and what it reads is left out.
+    fn readers_of(
+        &self,
+        roots: &[(Cell, String)],
+        asof: &str,
+        ask: Option<&ChecksRequest<'_>>,
+        out: &mut Functions,
+        readers: &mut HashMap<String, Vec<String>>,
+    ) -> Result<bool, EngineError> {
+        let mut earlier = roots.iter().any(|(_, at)| at != asof);
         let mut looked: HashSet<(String, String)> = HashSet::new();
         let mut todo: Vec<(String, String)> =
             roots.iter().map(|(root, _)| (root.function_name(), root.fn_hash.clone())).collect();
@@ -443,11 +527,13 @@ impl Engine {
             if !looked.insert((name.clone(), hash.clone())) {
                 continue;
             }
-            if out.elsewhere(&name, &hash, ask) {
+            if ask.is_some_and(|ask| out.elsewhere(&name, &hash, asof, ask)) {
                 out.here.insert(name);
                 continue;
             }
             let Some(desc) = self.descriptor_of(&hash)?.filter(|d| d.lang != STORED) else { continue };
+            // A formula reads so by `asof(c, T)` (SPEC 15.7); how another language does is not known here.
+            earlier |= desc.lang != "formula" || desc.body.to_ascii_lowercase().contains("asof");
             for input in &desc.inputs {
                 readers.entry(input.clone()).or_default().push(name.clone());
                 if names.insert(input.clone()) {
@@ -467,55 +553,38 @@ impl Engine {
                 }
             }
         }
-        let mut below = HashSet::new();
-        let mut rise: Vec<&String> = readers.keys().filter(|n| out.here.contains(*n)).collect();
-        while let Some(name) = rise.pop() {
-            for reader in readers.get(name).into_iter().flatten() {
-                if below.insert(reader.clone()) {
-                    rise.push(reader);
-                }
-            }
-        }
-        out.below = Arc::new(below);
-        Ok(out)
+        Ok(earlier)
     }
 
-    /// The way that begins at `roots`, of a figure as of `asof`, and the checks on it.
+    /// Walks the way on until nothing is left to look at but the cells of which it must be asked first whether they are
+    /// another mesh's ([`Walking::waiting`]).
     fn walk(
         &self,
         req: &mut Req<'_>,
-        roots: &[(Cell, String)],
-        asof: &str,
+        way: &mut Walking,
+        out: &mut Walked,
         ask: &ChecksRequest<'_>,
         classes: &mut Classes<'_>,
-        functions: &mut Functions,
-    ) -> Result<Walked, EngineError> {
-        let mut out = Walked::default();
-        let mut places: HashMap<(String, String), usize> = HashMap::new();
-        let mut nodes: Vec<Node> = Vec::new();
-        for (root, at) in roots {
-            let place = (root.id(), at.clone());
-            if places.contains_key(&place) {
-                continue;
-            }
-            places.insert(place.clone(), nodes.len());
-            nodes.push(Node { id: place.0, cell: root.clone(), at: place.1, counts: true, here: false });
-        }
-        let mut todo: Vec<usize> = (0..nodes.len()).rev().collect();
-        let mut left = ask.limit;
-        while let Some(n) = todo.pop() {
-            if left == 0 {
+        functions: &Functions,
+    ) -> Result<(), EngineError> {
+        while let Some(n) = way.todo.pop() {
+            if way.left == 0 {
                 out.unfinished = true;
+                way.waiting.clear();
                 break;
             }
-            left -= 1;
-            let (id, cell, at) = (nodes[n].id.clone(), nodes[n].cell.clone(), nodes[n].at.clone());
+            let (id, cell, at) = (way.nodes[n].id.clone(), way.nodes[n].cell.clone(), way.nodes[n].at.clone());
             let name = cell.function_name();
-            if functions.elsewhere(&name, &cell.fn_hash, ask) {
+            let Some(there) = functions.said_elsewhere(&name, &cell.fn_hash, &at, ask) else {
+                way.waiting.push(n);
+                continue;
+            };
+            way.left -= 1;
+            if there {
                 out.there.push((cell, at));
                 continue;
             }
-            nodes[n].here = true;
+            way.nodes[n].here = true;
             if !functions.below.contains(&name) {
                 continue;
             }
@@ -530,19 +599,29 @@ impl Engine {
             };
             for node in read {
                 let place = (node.id.clone(), node.at.clone());
-                if let Some(&known) = places.get(&place) {
-                    let known: &mut Node = &mut nodes[known];
-                    known.counts |= node.counts;
-                } else if todo.len() as u64 >= left {
+                if let Some(&known) = way.places.get(&place) {
+                    way.nodes[known].counts |= node.counts;
+                } else if (way.todo.len() + way.waiting.len()) as u64 >= way.left {
                     // It would never be its turn.
                     out.unfinished = true;
                 } else {
-                    places.insert(place, nodes.len());
-                    todo.push(nodes.len());
-                    nodes.push(node);
+                    way.places.insert(place, way.nodes.len());
+                    way.todo.push(way.nodes.len());
+                    way.nodes.push(node);
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The check cells of `nodes`, the cells of a figure's way as of `asof`, put in `out`.
+    fn checks_of(
+        &self,
+        nodes: &[Node],
+        asof: &str,
+        classes: &mut Classes<'_>,
+        out: &mut Walked,
+    ) -> Result<(), EngineError> {
         for node in nodes.iter().filter(|n| n.here && n.counts) {
             let Some(method) = classes.of(&node.cell, &node.at)? else { continue };
             for check in &method.checks {
@@ -557,7 +636,7 @@ impl Engine {
                 out.checks.insert(call_of(&cell, &node.at, asof), (cell, node.at.clone()));
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// The cells that the evaluation of `cell` (its id `id`) reads as of `at`, those that matter ([`Functions::matter`]).

@@ -554,6 +554,9 @@ pub(crate) struct Req<'e> {
     horizon: Option<Option<i64>>,
     /// Whether the horizon was taken before the request had any answer: a list may stand by it.
     horizon_first: bool,
+    /// A held version was found fresh as of an instant, not as of now: it may hold only until a version that is already
+    /// stored, and its answer does not say so ([`Req::held_ans`], [`Req::holds_until`]).
+    held_at_instant: bool,
     /// The lists over computed functions to keep once the request has stored what it made, with the count of clears.
     to_keep: Vec<(u64, Arc<SliceRead>)>,
     /// The order number through which the memo knew every stored version when the request began
@@ -768,6 +771,7 @@ impl<'e> Req<'e> {
             apart: false,
             horizon: None,
             horizon_first: false,
+            held_at_instant: false,
             to_keep: Vec::new(),
             through: eng.memo_through(),
             from_memo: HashSet::new(),
@@ -1704,6 +1708,9 @@ impl<'e> Req<'e> {
             row.lineage.names.iter().zip(&row.lineage.name_fns).map(|(n, h)| ((n.clone(), None), h.clone())).collect();
         let lin =
             Lin { fns: row.lineage.fns.iter().cloned().collect(), hosts: row.lineage.hosts.iter().cloned().collect() };
+        // Judged by the versions recorded up to the asof: one after it, stored already, ends the answer, and nobody asked for
+        // one. Judged as a current read is, there is none that the check has not seen.
+        self.held_at_instant |= !(self.current && f.asof.as_str() >= row.checked_recorded.as_str());
         // Not memoised: its inputs are not listed (the memo's dependents index takes them from them), so an
         // answer resting on it is not memoised either.
         Ok(Some(Arc::new(Ans {
@@ -1998,8 +2005,8 @@ impl<'e> Req<'e> {
         let mut facts = self.facts(&read, names);
         let r = &cand.receipt;
         count_publisher(&mut facts.lin, &f.cell, r.licence());
-        let until = self.holds_until(f, &facts.hi, facts.lin.as_ref(), &facts.names)?;
-        if !until {
+        // Only a current read keeps a check.
+        if self.current && !self.holds_until(f, &facts.hi, facts.lin.as_ref(), &facts.names)? {
             let licences = self.licences(&read)?;
             let dependent = self.asof_dependent(f);
             self.keep_check(f, r, &facts, &licences, dependent)?;
@@ -2670,7 +2677,10 @@ impl<'e> Req<'e> {
 
     /// Whether the answer of frame `f` is known to hold only until a later time (`hi`): a lineage check sees what is
     /// stored after it, not a version stored before it that answers later, so none is written nor moved, and later reads
-    /// walk. An engine without a memo does not follow `hi` and asks the store, where a check would be written.
+    /// walk. An engine without a memo does not follow `hi` and asks the store, where a check would be written; so does a
+    /// request that took a held version as of an instant, whose `hi` is not known. A check written over one said that every
+    /// version up to the horizon was seen, though the later ones were not, and the figure of the past was then answered as
+    /// of now.
     fn holds_until(
         &self,
         f: &Frame,
@@ -2678,7 +2688,7 @@ impl<'e> Req<'e> {
         lin: Option<&Lin>,
         names: &Names,
     ) -> Result<bool, EngineError> {
-        if hi.is_some() || self.eng.memo.enabled() {
+        if hi.is_some() || (self.eng.memo.enabled() && !self.held_at_instant) {
             return Ok(hi.is_some());
         }
         match (lin, f.seq0) {
@@ -3174,6 +3184,7 @@ impl<'e> Req<'e> {
             // The stored version stands for this answer: its check is moved as a recheck's is, when this evaluation is
             // one a check can speak for (as for a new version below).
             if how.computed
+                && self.current
                 && cand.as_ref().is_some_and(|c| c.receipt.hash() == p.receipt.hash())
                 && !self.holds_until(f, &facts.hi, facts.lin.as_ref(), &facts.names)?
             {

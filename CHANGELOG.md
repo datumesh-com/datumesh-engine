@@ -4,6 +4,11 @@ All notable changes to `datumesh-engine`.
 
 ## Unreleased
 
+**A figure of the past is no longer answered as of now** (in a part of the cases since 0.7.1). A read as of a past time that made a new figure over a held one, for
+example one two levels above it, wrote a check saying that every version stored by then was seen, those after that time
+too. The next read as of now, by an engine that did not have the figure in memory, answered the past value until something it rests on was
+stored. No such check is written now where a stored version answers later.
+
 **Repaired: a long-lived engine could keep a figure over a function that its name no longer means** (since 0.4.2). A figure kept because its
 value came out equal when a function it reads was bound anew rests on the new function, while its receipt is older. When a
 recorded row below it changed after that name was bound once more, the engine took the read for one pinned by hash (`super`) and kept

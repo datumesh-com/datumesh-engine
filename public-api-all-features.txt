@@ -145,10 +145,10 @@ pub datumesh_engine::Figure::Reads(&'a [(datumesh_core::model::Cell, core::optio
 pub datumesh_engine::Figure::Scenario(&'a datumesh_engine::ScenarioAnswer)
 impl<'a> core::clone::Clone for datumesh_engine::Figure<'a>
 pub fn datumesh_engine::Figure<'a>::clone(&self) -> Self
-impl<'a> core::convert::From<&'a datumesh_core::model::Cell> for datumesh_engine::Figure<'a>
-pub fn datumesh_engine::Figure<'a>::from(&'a datumesh_core::model::Cell) -> datumesh_engine::Figure<'a>
 impl<'a> core::convert::From<&'a [(datumesh_core::model::Cell, core::option::Option<alloc::string::String>)]> for datumesh_engine::Figure<'a>
 pub fn datumesh_engine::Figure<'a>::from(&'a [(datumesh_core::model::Cell, core::option::Option<alloc::string::String>)]) -> datumesh_engine::Figure<'a>
+impl<'a> core::convert::From<&'a datumesh_core::model::Cell> for datumesh_engine::Figure<'a>
+pub fn datumesh_engine::Figure<'a>::from(&'a datumesh_core::model::Cell) -> datumesh_engine::Figure<'a>
 impl<'a> core::convert::From<&'a datumesh_engine::ScenarioAnswer> for datumesh_engine::Figure<'a>
 pub fn datumesh_engine::Figure<'a>::from(&'a datumesh_engine::ScenarioAnswer) -> datumesh_engine::Figure<'a>
 impl<'a> core::fmt::Debug for datumesh_engine::Figure<'a>
@@ -233,9 +233,6 @@ pub fn datumesh_engine::ChecksRequest<'a>::clone(&self) -> Self
 impl<'a> core::marker::Copy for datumesh_engine::ChecksRequest<'a>
 pub struct datumesh_engine::Engine
 impl datumesh_engine::Engine
-pub fn datumesh_engine::Engine::checks<'a>(&self, impl core::convert::Into<datumesh_engine::Figure<'a>>, core::option::Option<&str>, &dyn core::ops::function::Fn(&datumesh_core::model::Cell) -> bool, u64) -> core::result::Result<datumesh_core::checks::Checks, datumesh_engine::EngineError>
-pub fn datumesh_engine::Engine::checks_for<'a>(&self, impl core::convert::Into<datumesh_engine::Figure<'a>>, &datumesh_engine::ChecksRequest<'_>) -> core::result::Result<datumesh_core::checks::Checks, datumesh_engine::EngineError>
-impl datumesh_engine::Engine
 pub fn datumesh_engine::Engine::builder(alloc::rcs::arc::Arc<(dyn datumesh_store::Store + core::marker::Send + core::marker::Sync)>, impl core::convert::Into<alloc::string::String>) -> datumesh_engine::EngineBuilder
 pub fn datumesh_engine::Engine::clear_kept(&self)
 pub fn datumesh_engine::Engine::clear_memo(&self)
@@ -251,6 +248,9 @@ pub fn datumesh_engine::Engine::resolve(&self, &datumesh_core::model::CellRef, c
 pub fn datumesh_engine::Engine::resolver_for(&self, &str) -> datumesh_engine::ReceiptResolver<'_>
 pub fn datumesh_engine::Engine::set_accepted_licences(&self, alloc::collections::btree::set::BTreeSet<alloc::string::String>)
 pub fn datumesh_engine::Engine::stored_version_added(&self, &str)
+impl datumesh_engine::Engine
+pub fn datumesh_engine::Engine::checks<'a>(&self, impl core::convert::Into<datumesh_engine::Figure<'a>>, core::option::Option<&str>, &dyn core::ops::function::Fn(&datumesh_core::model::Cell) -> bool, u64) -> core::result::Result<datumesh_core::checks::Checks, datumesh_engine::EngineError>
+pub fn datumesh_engine::Engine::checks_for<'a>(&self, impl core::convert::Into<datumesh_engine::Figure<'a>>, &datumesh_engine::ChecksRequest<'_>) -> core::result::Result<datumesh_core::checks::Checks, datumesh_engine::EngineError>
 impl datumesh_engine::Engine
 pub fn datumesh_engine::Engine::recheck(&self, &[datumesh_core::model::Cell], core::option::Option<&str>) -> core::result::Result<alloc::vec::Vec<datumesh_engine::Rechecked>, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::recheck_recalculated_only(&self, &datumesh_core::model::Cell, &str) -> core::result::Result<datumesh_engine::Outcome, datumesh_engine::EngineError>
@@ -421,6 +421,8 @@ pub fn datumesh_engine::ScenarioAnswer::eq(&self, &Self) -> bool
 impl core::fmt::Debug for datumesh_engine::ScenarioAnswer
 pub fn datumesh_engine::ScenarioAnswer::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for datumesh_engine::ScenarioAnswer
+impl<'a> core::convert::From<&'a datumesh_engine::ScenarioAnswer> for datumesh_engine::Figure<'a>
+pub fn datumesh_engine::Figure<'a>::from(&'a datumesh_engine::ScenarioAnswer) -> datumesh_engine::Figure<'a>
 pub struct datumesh_engine::Solve
 impl datumesh_engine::Solve
 pub fn datumesh_engine::Solve::new(datumesh_core::model::CellRef, datumesh_core::model::CellRef, datumesh_core::model::Scalar, datumesh_core::model::Scalar, datumesh_core::model::Scalar) -> datumesh_engine::Solve

@@ -23,7 +23,6 @@ mesh's cells the topmost on the way is asked for there, once, when a check may b
 without a value has none and is the error a scenario gives. No receipt, fuel or stored row of a figure changes because its checks were asked; the checks'
 own answers are kept as any. A figure whose functions reach no check costs one statement and no look at a cell. `Runtime::catches` (provided, `true`):
 whether a body may catch a fault. Requires the next datumesh-core.
-
 **The rows whose value is this** (provisional; SPEC 15.13). `Inputs::read_where(fn, pattern, value)` gives the members of a slice of a
 stored function whose value is `value`; the figure rests on those rows and on what left them, and on no others. `Inputs::read_slice_at_keys(fn,
 pattern, keys)` (`KeySet`) reads another stored function only at the keys of such rows. Both are provided methods, `EvalError::Runtime` by default:
@@ -35,6 +34,7 @@ figure that caught the fault of such a read is not kept. In a what-if both are t
 it, and `recheck` works a value slice out from the versions. Requires the next datumesh-core and datumesh-store (migration 24, SQLite 20). A figure without them is
 read, charged and signed as before, but for one repair: of several withdrawals in a list, the latest `tx` and the latest `asof` count each by
 itself (SPEC 8.2).
+
 **A formula can stop** (provisional; SPEC 15.12): a runtime returns `EvalError::Stopped(text)`, and the cell and every cell that
 reads it have no value, with that text: `Answer::Stopped(Stopped { cell, text, said })`, `cell` the one whose own formula stopped, and
 `EngineError::Stopped` in a scenario. Nothing catches it, whatever a runtime returns after such a read. A stop is memoised as a fault,

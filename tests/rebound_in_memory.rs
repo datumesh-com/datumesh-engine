@@ -9,7 +9,12 @@
 //! The world, once for each case under names of its own: `r(n)` recorded for n in 1..3, all 5 at the start. `mid(n)` means in
 //! turn A = r + 1, B = 2 * r - 4 (equal to A while r is 5 and only then), C = r + 1000, D = r + 5000. Figures: `top` = mid(1);
 //! `up` = top, two above mid; `list` = the sum of mid(n: *); `listup` = list; `pin` = mid@A(1) read by its hash, which stays
-//! at A whatever the name means; `mixed` = 100000 * that pinned read + mid(1), both in one body.
+//! at A whatever the name means; `mixed` = 100000 * that pinned read + mid(1), both in one body; `rows` = the sum of the
+//! recorded r(n: *) and `uprows` = rows, which read no name of a worked-out function.
+//!
+//! The second fault, found by seed 22 of the walk, needs no binding: a question as of a past time wrote with the figure a
+//! check that claimed too much, and the next question as of now, by an engine that starts from the store, believed it. Its
+//! short histories are the tests p1 to p4; p0 is the first fault by hand.
 //!
 //! The engine is told as the mesh tells it: `stored_version_added` for a version; for a binding there is no call, and before a
 //! question the order number it may trust its memory to (`memo_known_through`), or nothing at all: both ways are run. The clock
@@ -86,23 +91,26 @@ impl Case {
         name(f, self.k)
     }
 
-    fn row(&self, n: i64, s: usize) -> i64 {
-        self.rows.iter().filter(|(t, m, _)| *t <= s && *m == n).max_by_key(|(t, _, _)| *t).unwrap().2
+    /// The value of row `n` as of the half second after `s`; none: it is not recorded yet.
+    fn row(&self, n: i64, s: usize) -> Option<i64> {
+        self.rows.iter().filter(|(t, m, _)| *t <= s && *m == n).max_by_key(|(t, _, _)| *t).map(|x| x.2)
     }
 
     fn means(&self, s: usize) -> Fun {
         self.bound.iter().filter(|(t, _)| *t <= s).max_by_key(|(t, _)| *t).unwrap().1
     }
 
-    /// What figure `f` is as of the half second after `s`.
-    fn want(&self, f: &str, s: usize) -> i64 {
-        let mid = |n: i64| self.means(s).of(self.row(n, s));
-        let pinned = A.of(self.row(1, s));
+    /// What figure `f` is as of the half second after `s`; none: no value, for a row it needs is not recorded yet.
+    fn want(&self, f: &str, s: usize) -> Option<i64> {
+        let mid = |n: i64| self.row(n, s).map(|v| self.means(s).of(v));
+        let pinned = self.row(1, s).map(|v| A.of(v));
         match f {
             "mid" | "top" | "up" => mid(1),
             "list" | "listup" => (1..=3).map(mid).sum(),
             "pin" => pinned,
-            "mixed" => 100_000 * pinned + mid(1),
+            "mixed" => Some(100_000 * pinned? + mid(1)?),
+            // A recorded list has the rows there are.
+            "rows" | "uprows" => Some((1..=3).filter_map(|n| self.row(n, s)).sum()),
             _ => panic!("{f}"),
         }
     }
@@ -136,6 +144,11 @@ impl Home {
 
     /// The functions under names of their own; `mid` means A, every row is 5.
     fn case(&mut self) -> Case {
+        self.case_of([Some(5); 3])
+    }
+
+    /// The same with these rows, recorded in their order; none: not recorded.
+    fn case_of(&mut self, rows: [Option<i64>; 3]) -> Case {
         self.cases += 1;
         let k = self.cases;
         let r = name("r", k);
@@ -167,10 +180,19 @@ impl Home {
             let pinned = int(&i.read_pinned(&m, &h, &n1())?.value);
             Ok(num(&(100_000 * pinned + int(&i.read(&m, &n1())?)).to_string()))
         });
+        let (r, tag) = (name("r", k), format!("c{k}"));
+        self.w.native_fn(&name("rows", k), &[&r.clone()], &[], move |_, i, _| {
+            let ms = i.read_slice(&r, &pattern(&[("n", open()), (tag.as_str(), bound(num("1")))]))?;
+            Ok(sum(ms.iter().map(|m| &m.input.value)))
+        });
+        let l = name("rows", k);
+        self.w.native_fn(&name("uprows", k), &[&l.clone()], &[], move |_, i, _| i.read(&l, &args(&[])));
         let mut c = Case { k, hashes, bound: Vec::new(), rows: Vec::new() };
         self.bind(&mut c, A);
-        for n in 1..=3 {
-            self.record(&mut c, n, 5);
+        for (n, v) in (1..=3).zip(rows) {
+            if let Some(v) = v {
+                self.record(&mut c, n, v);
+            }
         }
         c
     }
@@ -200,13 +222,14 @@ impl Home {
         if self.horizon {
             e.memo_known_through(self.w.store.seq_horizon().unwrap());
         }
-        let want = c.want(f, s.unwrap_or(self.now));
+        let want = c.want(f, s.unwrap_or(self.now)).map_or("no value".to_string(), |v| v.to_string());
         let asof = s.map(after);
         let got = match e.get(&self.cell(c, f), asof.as_deref()) {
             Ok(a @ Answer::Receipt(_)) => receipt_of(&a).value().lexical().to_string(),
+            Ok(Answer::NotCovered { .. }) => "no value".to_string(),
             other => format!("{other:?}"),
         };
-        if got != want.to_string() {
+        if got != want {
             let when = s.map_or("now".to_string(), |s| format!("as of second {s}"));
             let bound: Vec<String> = c.bound.iter().map(|(t, f)| format!("{f:?} at {t}")).collect();
             self.wrong.push(format!(
@@ -222,6 +245,12 @@ impl Home {
     fn ask_long(&mut self, c: &Case, f: &str, s: Option<usize>, how: &str) {
         let e = self.long.clone();
         self.ask_one("the long-lived engine", &e, c, f, s, how);
+    }
+
+    /// An engine that knows nothing but the store.
+    fn ask_fresh(&mut self, c: &Case, f: &str, s: Option<usize>, how: &str) {
+        let e = self.w.engine();
+        self.ask_one("a fresh engine", &e, c, f, s, how);
     }
 
     /// All three; `first` says which begins, for they share a store and one may mend a figure for the next.
@@ -325,6 +354,111 @@ fn w7_the_store_is_judged_right_by_the_engines_without_a_memory() {
     }
 }
 
+// ---- short histories by hand -------------------------------------------------------------------------------------------
+
+/// The first fault: `mid` bound to A, asked; to B with the same value, asked; to C; the row again with the same value. The
+/// long-lived engine must give C's.
+#[test]
+fn p0_bound_to_an_equal_value_and_then_to_another_with_the_row_again() {
+    for horizon in [false, true] {
+        let mut h = Home::new(horizon);
+        for f in ["top", "up", "list", "listup"] {
+            let mut c = h.case();
+            h.ask_long(&c, f, None, "bound to A");
+            h.bind(&mut c, B);
+            h.ask_long(&c, f, None, "bound to B, the same value");
+            h.bind(&mut c, C);
+            h.record(&mut c, 1, 5);
+            h.ask_long(&c, f, None, "bound to C, the row again");
+            h.ask_all(&c, f, None, 0, "bound to C, the row again");
+        }
+        h.finish();
+    }
+}
+
+/// A change after some rows were there: one figure asked now or not at all before it, one asked as of before it by a fresh
+/// engine after it, and then one as of now by each kind of engine first. No binding but the first. As of the past again at
+/// the end: what it was.
+fn past_then_now(rows: [Option<i64>; 3], change: (i64, i64), past: &[&str], now: &[&str]) {
+    let mut h = Home::new(false);
+    for held in [None, Some(true), Some(false)] {
+        for p in past {
+            for f in now {
+                for first in 0..3 {
+                    let who = held.map_or("nobody", |long| if long { "the long-lived engine" } else { "a fresh one" });
+                    let how =
+                        format!("asked before the change by {who}; then {p} as of before it; then {f}; order {first}");
+                    let mut c = h.case_of(rows);
+                    let before = h.now;
+                    match held {
+                        Some(true) => h.ask_long(&c, past[0], None, &how),
+                        Some(false) => h.ask_fresh(&c, past[0], None, &how),
+                        None => {}
+                    }
+                    h.record(&mut c, change.0, change.1);
+                    h.ask_fresh(&c, p, Some(before), &how);
+                    h.ask_all(&c, f, None, first, &how);
+                    h.ask_all(&c, f, Some(before), first, &how);
+                    h.ask_all(&c, f, None, first, &how);
+                }
+            }
+        }
+    }
+    h.finish();
+}
+
+/// r(1) = 7, then 5: `mid`, `top` and `up` were 8 and are 6. Each asked as of the past, each as of now.
+#[test]
+fn p1_a_question_as_of_before_a_correction_and_then_as_of_now() {
+    let figures = ["mid", "top", "up"];
+    past_then_now([Some(7), None, None], (1, 5), &figures, &figures);
+}
+
+/// The same through a list of worked-out cells, and through one of recorded rows.
+#[test]
+fn p2_the_same_through_a_list() {
+    past_then_now([Some(7), Some(5), Some(5)], (1, 5), &["mid", "list", "listup"], &["list", "listup"]);
+    past_then_now([Some(7), Some(5), Some(5)], (1, 5), &["rows", "uprows"], &["rows", "uprows"]);
+}
+
+/// The change is a row that was not there: before it a figure that needs it has no value, and a recorded list one row less.
+#[test]
+fn p3_the_same_with_a_new_row() {
+    past_then_now([None; 3], (1, 5), &["mid", "top", "up"], &["mid", "top", "up"]);
+    past_then_now([Some(7), Some(5), None], (3, 5), &["mid", "list", "listup"], &["list", "listup"]);
+    past_then_now([Some(7), Some(5), None], (3, 5), &["rows", "uprows"], &["rows", "uprows"]);
+}
+
+/// Two corrections and two questions as of the past, in both orders, then now, and then the past again.
+#[test]
+fn p4_two_questions_as_of_the_past_then_now_then_the_past_again() {
+    let mut h = Home::new(false);
+    for f in ["mid", "top", "up", "listup", "uprows"] {
+        for later_first in [false, true] {
+            for first in 0..3 {
+                let how = format!("the later past first: {later_first}, order {first}");
+                let mut c = h.case_of([Some(7), Some(5), Some(5)]);
+                let mut times = [h.now, 0];
+                h.record(&mut c, 1, 5);
+                times[1] = h.now;
+                h.record(&mut c, 1, 9);
+                if later_first {
+                    times.reverse();
+                }
+                for s in times {
+                    h.ask_fresh(&c, f, Some(s), &how);
+                }
+                h.ask_all(&c, f, None, first, &how);
+                for s in times {
+                    h.ask_all(&c, f, Some(s), first, &how);
+                }
+                h.ask_all(&c, f, None, first, &how);
+            }
+        }
+    }
+    h.finish();
+}
+
 /// Every history of three events (a binding to A, B or C, the row again with the same value or another) with every choice
 /// of asking in between; `top` alone is asked, by the long-lived engine, and at the end by all.
 fn every_short_history(horizon: bool) {
@@ -344,7 +478,7 @@ fn every_short_history(horizon: bool) {
             let mut c = h.case();
             h.ask_long(&c, "top", None, &how);
             for (k, e) in history.into_iter().enumerate() {
-                let now = c.row(1, h.now);
+                let now = c.row(1, h.now).unwrap();
                 match e {
                     Bind(f) => h.bind(&mut c, f),
                     Same => h.record(&mut c, 1, now),

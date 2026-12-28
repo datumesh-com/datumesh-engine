@@ -4,6 +4,11 @@ All notable changes to `datumesh-engine`.
 
 ## Unreleased
 
+**Repaired: a long-lived engine could keep a figure over a function that its name no longer means** (since 0.4.2). A figure kept because its
+value came out equal when a function it reads was bound anew rests on the new function, while its receipt is older. When a
+recorded row below it changed after that name was bound once more, the engine took the read for one pinned by hash (`super`) and kept
+the figure by the function of between, as long as it was in memory; a new process answered rightly. It now goes by the names the answer recorded.
+
 **A formula can stop** (provisional; SPEC 15.12): a runtime returns `EvalError::Stopped(text)`, and the cell and every cell that
 reads it have no value, with that text: `Answer::Stopped(Stopped { cell, text, said })`, `cell` the one whose own formula stopped, and
 `EngineError::Stopped` in a scenario. Nothing catches it, whatever a runtime returns after such a read. A stop is memoised as a fault,

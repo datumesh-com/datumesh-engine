@@ -307,3 +307,7 @@ required-features = ["native-test"]
 [[test]]
 name = "stop_word_random"
 required-features = ["native-test"]
+
+[[test]]
+name = "rebound_in_memory"
+required-features = ["native-test"]

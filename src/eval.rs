@@ -825,11 +825,10 @@ impl<'e> Req<'e> {
         }
         if let (Done::Value(a), false) = (&done, again) {
             if a.listed {
-                let pins = self.eng.stopping(&cell.fn_hash, desc);
                 let passed = a.inputs.iter().map(|u| match u {
+                    // Whether it was read by its hash an input does not say: the caller asks `again` where it matters.
                     Use::Cell { id, cell, at, .. } => {
-                        let pinned = at.is_none() && pins.pinned.contains(&cell.fn_hash);
-                        Passed::Cell { id: id.clone(), cell: cell.clone(), at: at.clone(), pinned }
+                        Passed::Cell { id: id.clone(), cell: cell.clone(), at: at.clone(), pinned: false }
                     }
                     Use::Slice(s) => Passed::Slice(s.clone()),
                 });

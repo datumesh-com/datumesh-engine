@@ -14,6 +14,7 @@ impl core::fmt::Debug for datumesh_engine::native_test::NativeTest
 pub fn datumesh_engine::native_test::NativeTest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl datumesh_engine::Runtime for datumesh_engine::native_test::NativeTest
 pub fn datumesh_engine::native_test::NativeTest::asof_dependent(&self, &datumesh_core::descriptor::FunctionDescriptor) -> bool
+pub fn datumesh_engine::native_test::NativeTest::catches(&self, &datumesh_core::descriptor::FunctionDescriptor) -> bool
 pub fn datumesh_engine::native_test::NativeTest::evaluate(&self, &datumesh_core::descriptor::FunctionDescriptor, &datumesh_core::model::Cell, &mut dyn datumesh_engine::Inputs, &mut datumesh_engine::Budget) -> core::result::Result<datumesh_core::model::Scalar, datumesh_engine::EvalError>
 pub fn datumesh_engine::native_test::NativeTest::lang(&self) -> &str
 pub fn datumesh_engine::native_test::NativeTest::stopping(&self, &datumesh_core::descriptor::FunctionDescriptor) -> datumesh_engine::Stopping
@@ -533,6 +534,7 @@ pub fn datumesh_engine::Runtime::lang(&self) -> &str
 pub fn datumesh_engine::Runtime::stopping(&self, &datumesh_core::descriptor::FunctionDescriptor) -> datumesh_engine::Stopping
 impl datumesh_engine::Runtime for datumesh_engine::native_test::NativeTest
 pub fn datumesh_engine::native_test::NativeTest::asof_dependent(&self, &datumesh_core::descriptor::FunctionDescriptor) -> bool
+pub fn datumesh_engine::native_test::NativeTest::catches(&self, &datumesh_core::descriptor::FunctionDescriptor) -> bool
 pub fn datumesh_engine::native_test::NativeTest::evaluate(&self, &datumesh_core::descriptor::FunctionDescriptor, &datumesh_core::model::Cell, &mut dyn datumesh_engine::Inputs, &mut datumesh_engine::Budget) -> core::result::Result<datumesh_core::model::Scalar, datumesh_engine::EvalError>
 pub fn datumesh_engine::native_test::NativeTest::lang(&self) -> &str
 pub fn datumesh_engine::native_test::NativeTest::stopping(&self, &datumesh_core::descriptor::FunctionDescriptor) -> datumesh_engine::Stopping

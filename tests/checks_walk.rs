@@ -425,7 +425,7 @@ fn run_seed(default: u64) {
     let mut counts = [0usize; SCENES.len()];
     for step in 1..=steps {
         walk.at = format!("seed {seed}, step {step}");
-        if step % 5 == 0 {
+        if step.is_multiple_of(5) {
             let n = (step / 5 - 1) % SCENES.len();
             counts[n] += usize::from(walk.scene(n));
         } else {

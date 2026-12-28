@@ -655,14 +655,13 @@ impl Engine {
         let (mut passed, told) = req.way(cell, id, &desc, at, false)?;
         // An override answers for the parent's cell that it corrects: read by `super`, with its own arguments (16.10).
         let overrides = classes.of(cell, at)?.is_some();
-        let corrected =
-            |c: &Cell, pinned: bool| pinned && overrides && c.fn_name == cell.fn_name && c.args == cell.args;
+        let same = |c: &Cell| overrides && c.fn_name == cell.fn_name && c.args == cell.args;
         if !told {
-            // Its inputs name a cell once: whether the body reads that one by its name as well, only the body says.
+            // Whether such a cell was read by `super`, by its name or in both ways, its inputs do not say. The body does.
             let mut doubt = false;
             for p in &passed {
-                if let Passed::Cell { cell: c, pinned, .. } = p {
-                    doubt |= corrected(c, *pinned) && classes.of(c, at)?.is_some_and(|m| !m.checks.is_empty());
+                if let Passed::Cell { cell: c, at: None, .. } = p {
+                    doubt |= same(c) && classes.of(c, at)?.is_some_and(|m| !m.checks.is_empty());
                 }
             }
             if doubt {
@@ -673,7 +672,7 @@ impl Engine {
         for p in passed {
             match p {
                 Passed::Cell { id, cell: c, at: earlier, pinned } if functions.matter(&c.function_name()) => {
-                    let counts = !corrected(&c, pinned);
+                    let counts = !(pinned && same(&c));
                     out.push(Node { id, cell: c, at: earlier.unwrap_or_else(|| at.to_string()), counts, here: false });
                 }
                 Passed::Slice(s) if functions.matter(&s.fn_name) => {

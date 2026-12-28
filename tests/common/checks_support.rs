@@ -965,7 +965,7 @@ impl Home {
         let by_hand = Said { n, first: first.to_vec(), unfinished: false };
         assert_eq!(want, Some(by_hand), "{what}: {}: the oracle against the numbers of the test", call(f, a));
         for (i, (who, e)) in self.engines().into_iter().enumerate() {
-            if let Some(x) = self.wrong(&e, f, a, asof, (i + self.first) % 2 == 0) {
+            if let Some(x) = self.wrong(&e, f, a, asof, (i + self.first).is_multiple_of(2)) {
                 panic!("{what}: {} as of {asof:?}: {who} (order {}) {x}", call(f, a), self.first);
             }
         }

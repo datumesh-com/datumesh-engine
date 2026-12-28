@@ -427,9 +427,16 @@ fn c07_a_check_added_to_the_class_later() {
         let own = [("entered", &entered), ("said", &said), ("value", &value)];
         h.class(C, None, &["n"], &own, &[("value", &["said"])], &tx);
         let said_of = call(C_SAID, N1);
-        h.say(of, N1, None, [0, 0, 1, 0], &[said_of.clone()], "it has one now, and nothing of the figure changed");
+        h.say(
+            of,
+            N1,
+            None,
+            [0, 0, 1, 0],
+            std::slice::from_ref(&said_of),
+            "it has one now, and nothing of the figure changed",
+        );
         h.say(of, N1, Some(&before), [0; 4], &[], "as of before it had none");
-        h.say(of, N1, Some(&tx), [0, 0, 1, 0], &[said_of.clone()], "as of that very instant it has");
+        h.say(of, N1, Some(&tx), [0, 0, 1, 0], std::slice::from_ref(&said_of), "as of that very instant it has");
         h.put(C_SAID, N1, w("agreed"));
         h.say(of, N1, None, [1, 0, 0, 0], &[], "the word of now");
         h.say(of, N1, Some(&tx), [0, 0, 1, 0], &[said_of], "and that of then");
@@ -661,7 +668,7 @@ fn c12_a_limit_never_makes_it_agreed() {
             let mut parts = 0;
             for (i, limit) in limits.iter().enumerate() {
                 // In turn the long-lived one, which holds what the last answers left, and a fresh one.
-                let e = if i % 2 == 0 { h.long.clone() } else { h.engine_with(|b| b) };
+                let e = if i.is_multiple_of(2) { h.long.clone() } else { h.engine_with(|b| b) };
                 let what = format!("{} with a limit of {limit}", call(f, a));
                 let c = engine_checks(&e, &h.cellref(f, a), None, &anyone, *limit);
                 let c = c.unwrap_or_else(|x| panic!("{what}: the figure has a value: {x}"));

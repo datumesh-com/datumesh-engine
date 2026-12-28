@@ -629,15 +629,6 @@ enum ReadBy<'a> {
     Known { named: bool },
 }
 
-/// How a cell was read by the answer that rests on it.
-#[derive(Clone, Copy)]
-enum ReadBy<'a> {
-    /// By the answer's receipt, of this asof: by name when the name meant the cell's function then, else pinned.
-    Receipt(&'a str),
-    /// By the names the answer recorded.
-    Known { named: bool },
-}
-
 /// How an input of a version compares as of the asof.
 enum Check {
     /// The same: the read, the name it relied on (none for a pinned read) and its function hash.

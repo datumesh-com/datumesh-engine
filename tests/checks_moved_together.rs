@@ -19,6 +19,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use common::wire::{matching, Wire};
@@ -342,13 +343,14 @@ fn p3_a_store_that_fails_while_moving_checks() {
         let w = accounts_world(BIG);
         ask_all(&w, &w.engine(), BIG);
         w.publish(&row_cell(&w, 0), "77", &t(11, 0));
-        let snap = |w: &World| -> Vec<(String, i64)> {
+        // By the table's key: a version that is added in between moves the place of the others.
+        let snap = |w: &World| -> BTreeMap<(String, String, String), i64> {
             w.db()
                 .client()
-                .query("SELECT cell_id, checked_seq FROM computed_checks ORDER BY cell_id, tx", &[])
+                .query("SELECT cell_id, tx, asof, checked_seq FROM computed_checks", &[])
                 .unwrap()
                 .iter()
-                .map(|r| (r.get(0), r.get(1)))
+                .map(|r| ((r.get(0), r.get(1), r.get(2)), r.get(3)))
                 .collect()
         };
         let before = snap(&w);
@@ -365,8 +367,9 @@ fn p3_a_store_that_fails_while_moving_checks() {
         }
         untrip(&w);
         let after = snap(&w);
-        for (b, a) in before.iter().zip(after.iter()) {
-            assert!(a.1 >= b.1, "a check went backwards: {b:?} then {a:?}");
+        for (row, b) in &before {
+            let a = after.get(row).unwrap_or_else(|| panic!("the check of {row:?} is gone"));
+            assert!(a >= b, "a check went backwards: {row:?}: {b} then {a}");
         }
         let got = ask_all(&w, &w.engine(), BIG);
         let want = reference(BIG, &[(0, "77", t(11, 0))]);

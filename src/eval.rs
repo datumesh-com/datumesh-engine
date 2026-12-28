@@ -617,6 +617,15 @@ pub(crate) struct Req<'e> {
     looked: Vec<(String, Cell)>,
 }
 
+/// How a cell was read by the answer that rests on it.
+#[derive(Clone, Copy)]
+enum ReadBy<'a> {
+    /// By the answer's receipt, of this asof: by name when the name meant the cell's function then, else pinned.
+    Receipt(&'a str),
+    /// By the names the answer recorded.
+    Known { named: bool },
+}
+
 /// How an input of a version compares as of the asof.
 enum Check {
     /// The same: the read, the name it relied on (none for a pinned read) and its function hash.
@@ -1699,7 +1708,10 @@ impl<'e> Req<'e> {
         while let Some(u) = ans.inputs.get(*idx) {
             let check = match u {
                 Use::Cell { id, cell, hash, value, at } => {
-                    self.check_use(cell, id, hash, value, at.as_deref(), &asof, &ans.asof)?
+                    // By the names the answer recorded, not by its receipt's asof: a version kept across a change may rest on
+                    // a function bound to the name only since, and that asof would make its read a pinned one.
+                    let named = ans.names.get(&(cell.function_name(), None)) == Some(&cell.fn_hash);
+                    self.check_use(cell, id, hash, value, at.as_deref(), &asof, ReadBy::Known { named })?
                 }
                 Use::Slice(old) => {
                     let old_members: Vec<(String, Scalar)> =
@@ -2237,7 +2249,7 @@ impl<'e> Req<'e> {
         let held = self.waiting.remove(h);
         let Some(input) = (if held.is_some() { held } else { self.receipt(h)? }) else { return Ok(Check::Differs) };
         let r = &input.receipt;
-        let check = self.check_use(r.cell(), &r.cell().id(), h, r.value(), None, asof, reader)?;
+        let check = self.check_use(r.cell(), &r.cell().id(), h, r.value(), None, asof, ReadBy::Receipt(reader))?;
         if matches!(check, Check::Pending(_) | Check::Prove(_)) {
             self.waiting.insert(h.to_string(), input);
         }
@@ -2245,8 +2257,8 @@ impl<'e> Req<'e> {
     }
 
     /// Whether `cell`, its name resolving to its function, gives receipt `h` or value `value`
-    /// as of `at` (a transaction-time read), else as of `asof`. `reader` is the asof of the
-    /// answer that read it. A read of a name resolved the name as of the reader's asof (the
+    /// as of `at` (a transaction-time read), else as of `asof`. `by`: how it was read. A receipt does not say it, but
+    /// a read of a name resolved the name as of the receipt's asof (the
     /// binding then starts no later than it: see [`Req::binding_asof`]); a pinned read
     /// (`read_pinned`, SPEC 16.3) did not, relies on no binding, and is checked by its hash
     /// alone, with no name recorded.
@@ -2259,7 +2271,7 @@ impl<'e> Req<'e> {
         value: &Scalar,
         at: Option<&str>,
         asof: &str,
-        reader: &str,
+        by: ReadBy<'_>,
     ) -> Result<Check, EngineError> {
         let when = at.unwrap_or(asof).to_string();
         let name = cell.function_name();
@@ -2267,9 +2279,10 @@ impl<'e> Req<'e> {
         // Pinned: the name did not resolve to the hash as of the reader's asof. The binding
         // current as of `when` answers for the reader's asof too when it began no later (no
         // binding starts in between): the store is asked only otherwise.
-        let pinned = match at {
-            Some(_) => false,
-            None => {
+        let pinned = match (at, by) {
+            (Some(_), _) => false,
+            (None, ReadBy::Known { named }) => !named,
+            (None, ReadBy::Receipt(reader)) => {
                 let current = self.binding_ref(&name, &when).map_err(fail)?.clone();
                 let at_reader = match current {
                     None => None,

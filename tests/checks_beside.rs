@@ -366,6 +366,44 @@ fn c05_two_levels_and_a_class_that_moved_on() {
     });
 }
 
+/// The parent is bound anew with one check more, and the subclass is not defined again: the class it names as its parent has no name
+/// bound to it, so the check it inherits cannot be read. It is not checked, and is not the parent's own cell of today. Defined
+/// again, the subclass has it back, and the new one too (16.3, 16.10).
+#[test]
+fn c05_a_parent_bound_anew() {
+    let (signed_of, stamped_of) = ("rates.example.org/ledger/signed", "rates.example.org/ledger/stamped");
+    each(|h| {
+        let signed = h.stored(signed_of, &["account"], true);
+        ledger_again(h, ("signed", &signed), &[("movement", &["bank_agrees", "signed"])]);
+        let tx = h.tick();
+        tax_ledger(h, 0, "", &tx);
+        let both = "calc.example.net/parent_and_child";
+        h.figure(both, &["account"], "", &[MOVEMENT, S_MOVEMENT], |a, i| {
+            let a = [("account", a["account"]), ("day", 1)];
+            Ok(V::N(read(i, S_MOVEMENT, &a)? + read(i, MOVEMENT, &a)?))
+        });
+        h.days(1, &[(100, Some(110))]);
+        h.row(S_TAX, 1, 1, 10);
+        h.put(S_FILED, D1, w("agreed"));
+        h.put(signed_of, ONE, w("agreed"));
+        let not = [day(1, 1)];
+        h.say(S_MOVEMENT, D1, None, [3, 0, 0, 0], &[], "its own two, and the one it inherits");
+        h.say(both, ONE, None, [3, 0, 1, 0], &not, "signed is one cell for both");
+        let before = tx_of(h.k);
+        let stamped = h.stored(stamped_of, &["account"], true);
+        ledger_again(h, ("stamped", &stamped), &[("movement", &["bank_agrees", "signed", "stamped"])]);
+        h.put(stamped_of, ONE, w("explained"));
+        h.say(S_MOVEMENT, D1, None, [2, 0, 0, 1], &[], "the inherited one cannot be read");
+        h.say(MOVEMENT, D1, None, [1, 1, 1, 0], &not, "the parent has all of its own");
+        h.say(both, ONE, None, [3, 1, 1, 1], &not, "signed of the parent, and one that cannot be read");
+        h.say(S_MOVEMENT, D1, Some(&before), [3, 0, 0, 0], &[], "as of before it could");
+        let tx = h.tick();
+        tax_ledger(h, 0, "", &tx);
+        h.say(S_MOVEMENT, D1, None, [3, 1, 0, 0], &[], "defined again, with the new one");
+        h.say(both, ONE, None, [3, 1, 1, 0], &not, "and each is one cell again");
+    });
+}
+
 // ---- 6. A check that reads the figure it checks ------------------------------------------------------------------------------------
 
 /// `bank_agrees` reads `movement`, which it checks: no circle. Asked for itself it is a figure as any other. What a check reads is not

@@ -293,11 +293,12 @@ pub struct Def {
     pub body: Option<Body>,
 }
 
-/// A class as bound: each method's function hash and the class that defines it (16.3), and its checks.
+/// A class as bound: each method's function hash and, of an inherited one, the hash of the class that defines it (16.3); and its
+/// checks. A hash, and no name: which name means that class is a matter of the instant.
 #[derive(Clone, Debug, Default)]
 pub struct Class {
     pub hash: String,
-    pub methods: BTreeMap<String, (String, String)>,
+    pub methods: BTreeMap<String, (String, Option<String>)>,
     pub checked_by: BTreeMap<String, Vec<String>>,
 }
 
@@ -326,6 +327,11 @@ impl Model {
 
     pub fn class_at(&self, name: &str, at: &str) -> Option<&Class> {
         bound_at(self.classes.get(name), at)
+    }
+
+    /// The first name that is bound to the class with this hash as of `at`.
+    fn class_name(&self, hash: &str, at: &str) -> Option<&String> {
+        self.classes.keys().find(|n| self.class_at(n, at).is_some_and(|c| c.hash == hash))
     }
 }
 
@@ -596,7 +602,12 @@ pub fn oracle(
             let (hash, home) = &class.methods[c];
             let takes = &m.defs[hash].args;
             let args: Cellargs = key.args.iter().filter(|(k, _)| takes.contains(k)).cloned().collect();
-            let check = Key { name: format!("{home}/{c}"), hash: hash.clone(), args, at: key.at.clone() };
+            // An inherited check is read under the name of the class that defines it, as bound at the cell's instant. With no
+            // name bound to that class the read fails: it is a check of this class then, and has no word.
+            let own = key.name.rsplit_once('/').unwrap().0;
+            let of = home.as_ref().map_or(Some(own), |d| m.class_name(d, &key.at).map(String::as_str));
+            let check =
+                Key { name: format!("{}/{c}", of.unwrap_or(own)), hash: hash.clone(), args, at: key.at.clone() };
             checks.insert(check.call(asof), check);
         }
     }
@@ -795,10 +806,13 @@ impl Home {
     ) {
         let parent = parent.map(|p| self.m.class_at(p, tx).unwrap().clone());
         let mut c = Class { hash: String::new(), ..parent.clone().unwrap_or_default() };
+        if let Some(p) = &parent {
+            c.methods.values_mut().for_each(|(_, home)| *home = home.take().or(Some(p.hash.clone())));
+        }
         let mut made = Vec::new();
         for (m, hash) in own {
             if parent.as_ref().and_then(|p| p.methods.get(*m)).map(|(h, _)| h) != Some(*hash) {
-                c.methods.insert(m.to_string(), (hash.to_string(), name.to_string()));
+                c.methods.insert(m.to_string(), (hash.to_string(), None));
                 made.push((m.to_string(), hash.to_string()));
             }
         }

@@ -327,3 +327,7 @@ required-features = ["native-test"]
 [[test]]
 name = "checks_walk"
 required-features = ["native-test"]
+
+[[test]]
+name = "rebound_in_memory"
+required-features = ["native-test"]

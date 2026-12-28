@@ -107,7 +107,7 @@ impl Engine {
         let a = asof.unwrap_or(&now).to_string();
         lexical::check_instant(&a, "$.asof").map_err(EngineError::Invalid)?;
         self.barrier()?;
-        let scope = Arc::new(Scope { recalculated: true, ..Scope::default() });
+        let scope = Arc::new(Scope::recalculated());
         let budget = Budget::with_work(self.fuel, self.work_limit);
         Ok(Rechecker {
             eng: self,
@@ -120,7 +120,7 @@ impl Engine {
     /// The second way of [`recheck`](Engine::recheck) alone, so that a test can count what it reads.
     #[cfg(feature = "native-test")]
     pub fn recheck_recalculated_only(&self, cell: &Cell, asof: &str) -> Result<Outcome, EngineError> {
-        let scope = Arc::new(Scope { recalculated: true, ..Scope::default() });
+        let scope = Arc::new(Scope::recalculated());
         let budget = Budget::with_work(self.fuel, self.work_limit);
         let Some(desc) = self.descriptor_of(&cell.fn_hash)? else { return Ok(Outcome::None(None)) };
         outcome(&mut Req::scoped(self, asof, asof, scope, &budget).apart(), cell, &desc)

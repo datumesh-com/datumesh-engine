@@ -280,7 +280,9 @@
 //! # Scenarios
 //!
 //! [`Engine::whatif`] (since 0.5.0) evaluates a cell with overrides in place, as a labelled
-//! scenario: nothing is written, signed or memoised, and the answer has no receipt. A solve
+//! scenario: nothing is written, signed or memoised, and the answer has no receipt. The answer is the one the
+//! cell would have if the change were recorded: a changed cell is seen so by every read it belongs to, whichever slice the
+//! change was written under. A solve
 //! ([`Solve`]) finds the value of one number cell by bisection. [`Engine::whatif_many`] (provisional)
 //! answers several cells under one set of overrides, each with its own error, evaluating what they
 //! share once.
@@ -408,4 +410,4 @@ pub use runtime::{
     also_computed, Budget, FnBinding, Input, Inputs, Member, Pattern, ReceiptTerms, Runtime, SlicePattern, Stopping,
 };
 pub use unstored::{keep_unstored, kept_at_limit, Unstored};
-pub use whatif::{ListMissed, Overrides, ScenarioAnswer, ScenarioOverride, Solve};
+pub use whatif::{OverrideConflict, Overrides, ScenarioAnswer, ScenarioOverride, Solve};

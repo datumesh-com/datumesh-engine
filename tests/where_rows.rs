@@ -928,19 +928,15 @@ fn case_23_a_scenario_moves_the_rows_first_and_then_takes_those_with_the_value()
         }
         let o = Overrides::new().slice_members(date_list(h), vec![]);
         says(h, IDS, 1, &o, v(0), "no rows at all");
-        // A value of a cell with no version is no row, as in any list, and the answer names the list it does not reach.
-        let o = Overrides::new().value(date_ref(h, 8), day(1));
-        says(h, IDS, 1, &o, v(2), "a date given to a row that is not there");
-        let s = h.long.whatif(&h.day_ref(IDS, 1), None, &o, None).unwrap();
-        assert_eq!(s.lists_missed.len(), 1, "{:?}", s.lists_missed);
-        let missed = &s.lists_missed[0];
-        assert!(missed.list.value_part().is_none(), "the list named is `date(id: *)`: {:?}", missed.list);
-        assert_eq!(missed.list.id(), day_slice(&h.w, 1).value_part().unwrap().0.id());
-        assert_eq!((missed.not_added.clone(), missed.not_removed.len()), (vec![h.cell(DATE, 8, 0)], 0));
-        // Named, it is reached, and nothing is missed.
-        let o = Overrides::new().slice(date_list(h), vec![(date_ref(h, 8), day(1))], vec![]);
-        let s = h.long.whatif(&h.day_ref(IDS, 1), None, &o, None).unwrap();
-        assert_eq!((int(&s.value), s.lists_missed.len()), (3, 0));
+        // A value of a cell with no version is a row, whether the list is named or not (row 15 of 28 December 2026).
+        for o in [
+            Overrides::new().value(date_ref(h, 8), day(1)),
+            Overrides::new().slice(date_list(h), vec![(date_ref(h, 8), day(1))], vec![]),
+        ] {
+            for (f, want) in [(IDS, 3), (MOVED, 112), (UP2, 112)] {
+                says(h, f, 1, &o, v(want), "a date given to a row that is not there");
+            }
+        }
         // Nothing real changed.
         h.ask_all(&[1, 2, 3], "after the scenarios");
     });

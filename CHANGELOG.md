@@ -35,8 +35,7 @@ a wrapper of the engine's inputs passes them on. A figure is found again when a 
 one leaves, and when one is recorded late: `stored_version_added` asks the store for every value the cell ever had. The rows that once
 had the value and are looked at for it count as work, not as fuel. A read at keys is never kept as a list, writes no member-set row and always stores
 its manifest; the store records which entry of a receipt was read so, and an entry of which that is not known is judged as the whole list. A
-figure that caught the fault of such a read is not kept. In a what-if both are taken from the slice of cells as the scenario leaves
-it, and `recheck` works a value slice out from the versions. Requires the next datumesh-core and datumesh-store (migration 24, SQLite 20). A figure without them is
+figure that caught the fault of such a read is not kept. A what-if's changes are in both, and `recheck` works a value slice out from the versions. Requires the next datumesh-core and datumesh-store (migration 24, SQLite 20). A figure without them is
 read, charged and signed as before, but for one repair: of several withdrawals in a list, the latest `tx` and the latest `asof` count each by
 itself (SPEC 8.2).
 
@@ -65,10 +64,23 @@ and asks for its own cells.
 **The memory of opened receipts keeps what is in use**: it goes in two halves in place of emptying itself when full. New, provisional:
 `Inputs::receipt_terms(hash)`, the licence and signer's host of a receipt that a read gave, for a runtime that judges its inputs by them.
 
-**A what-if says which lists it does not reach** (provisional): `ScenarioAnswer::lists_missed`, a `ListMissed` for each list of a stored
-function that the figure read and no override names, though a cell the scenario adds or gives a value belongs to it (`not_added`), or
-one it takes out of another list still stands in it (`not_removed`). A slice override changes the one slice it names (SPEC 5.9); a sum
-over a range of it came out without the added cell and without a word. No value changes.
+**A what-if reaches every list** (SPEC 5.9): its answer is the one the books would give if the change were recorded. A cell given a
+value is in every list it belongs to, by its arguments, its value and its keys, and a removed one is in none, whichever slice the
+change was written under. **Answers of released versions change:**
+- a row added under one slice is in every other list, range and whole column of its function too; a removed one is gone from them all;
+- a removed row read alone has no value, nor has a figure that needs it (`otherwise` fills it);
+- `slice_members`: the recorded members it leaves out are gone everywhere, and its own are in all their lists;
+- **a value for a cell that is not recorded puts the cell in its lists**, also a solve's `vary`;
+- overrides that contradict each other are refused: `E_CANON_ARG_DUPLICATE` for two different values of one cell, `E_SLICE_MEMBER` for
+  one given a value (or varied) and removed, or left out of a members list it belongs to;
+- the same value for one cell under two lists, or by a value override and under a list, counts once. Two value overrides of one cell stay
+  refused, whatever their values.
+
+As before: `versions(c, ..)` gives what is recorded (with the value of an overridden cell), a list of worked-out figures keeps its
+declared members, and a given value of a worked-out cell is that cell's alone. Provisional: `ScenarioAnswer::new_cells` names the cells
+given a value that are not recorded; `Engine::override_conflict` (`OverrideConflict`) says which cell two overrides contradict each other
+about; `Engine::whatif_list` gives a list of cells as a scenario leaves it. A scenario asks for each name it reaches what the name ever
+meant (`Store::bound_functions`), so a figure read by its hash or as of an earlier time is worked out anew when the change reaches it.
 
 **Whether held figures are right** (provisional): `Engine::recheck(cells, asof)` answers each cell twice as of one instant, as a new
 process would answer it today and recalculated from the recorded cells and the definitions, and names where the difference starts (`starts_at`), the lowest figure where the

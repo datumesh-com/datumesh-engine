@@ -27,11 +27,11 @@ use crate::check::{check_args, valid_args};
 use crate::engine::{Engine, ManifestPolicy, STORED};
 use crate::error::{EngineError, EvalError, Stopped, StoreError};
 use crate::memo::{Entry, Watch};
-use crate::runtime::{Budget, FnBinding, Input, Inputs, Member, Pattern, ReceiptTerms, SlicePattern};
+use crate::runtime::{Budget, FnBinding, Input, Inputs, Member, Pattern, ReceiptTerms, SlicePattern, Stopping};
 use crate::sign::receipt_json;
 use crate::size::{args as args_bytes, text};
-use crate::slice::{cells_slice, extent_cells, holds, spec_of, versions_cell, versions_slice, Given, Spec};
-use crate::whatif::{scoped_hash, ListMissed, Scope};
+use crate::slice::{cells_slice, extent_cells, spec_of, versions_cell, versions_slice, Given, Spec};
+use crate::whatif::{scoped_hash, Scope};
 
 /// The earliest instant: the asof and tx of a computed receipt with no inputs.
 pub(crate) const MIN_INSTANT: &str = "0001-01-01T00:00:00.000000Z";
@@ -581,15 +581,10 @@ pub(crate) struct Req<'e> {
     /// The overrides of a scenario ([`Engine::whatif`](crate::Engine::whatif)): the request
     /// evaluates in its scope, and writes nothing.
     scope: Option<Arc<Scope>>,
-    /// The lists read that the scenario does not reach (SPEC 5.9), one for each reading.
-    lists_missed: Vec<ListMissed>,
-    /// Which of them a list is, by its place in [`Req::slices`].
-    missed_lists: HashMap<(String, String), usize>,
-    /// Which of them the evaluation of a cell read, itself or below it, by asof and cell id.
-    missed_cells: HashMap<String, HashMap<String, BTreeSet<usize>>>,
-    /// The function names each function name reaches through declared inputs, itself
-    /// included, as of the request's asof (see [`Req::dependent`]).
-    closures: HashMap<String, Arc<HashSet<String>>>,
+    /// The function names each function (its name and hash) reaches, itself included, as of the request's asof (see [`Req::dependent`]).
+    closures: HashMap<(String, String), Arc<HashSet<String>>>,
+    /// The functions a name was ever bound to at or before an instant, once asked ([`Req::reads_below`]).
+    bound: HashMap<(String, String), Arc<Vec<String>>>,
     /// Whether the functions read by a name as of an instant can stop, once asked ([`Req::can_stop`]).
     stops: HashMap<(String, String), bool>,
     /// A current read (CONTRACT-guard-patch G10): stores as one, whatever its asof.
@@ -649,14 +644,13 @@ enum Check {
 enum SliceOutcome {
     Ready(Arc<SliceRead>),
     Pending(Vec<Pend>),
-    /// A member over a computed function has no value (since the instant given); with the lists below the members asked
-    /// that the scenario does not reach.
-    Absent(String, BTreeSet<usize>),
-    /// A member over a computed function stopped, the first in key order; with those lists.
-    Stopped(Arc<FaultAns>, BTreeSet<usize>),
+    /// A member over a computed function has no value (since the instant given).
+    Absent(String),
+    /// A member over a computed function stopped, the first in key order.
+    Stopped(Arc<FaultAns>),
     /// A key of a stored function's slice read at keys has no member; with the latest tx and asof of the withdrawals at the
-    /// keys, which count for the time of whatever is put in its place (SPEC 8.2), and those lists.
-    NoMember(Option<(String, String)>, BTreeSet<usize>),
+    /// keys, which count for the time of whatever is put in its place (SPEC 8.2).
+    NoMember(Option<(String, String)>),
 }
 
 /// What [`Req::kept_slice`] found.
@@ -983,10 +977,8 @@ impl<'e> Req<'e> {
             learned: Vec::new(),
             budget: Budget::with_work(eng.fuel, eng.work_limit),
             scope: None,
-            lists_missed: Vec::new(),
-            missed_lists: HashMap::new(),
-            missed_cells: HashMap::new(),
             closures: HashMap::new(),
+            bound: HashMap::new(),
             stops: HashMap::new(),
             current: false,
             apart: false,
@@ -1017,46 +1009,40 @@ impl<'e> Req<'e> {
     }
 
     /// Whether the cell's value may change under the scenario's overrides: a computed cell
-    /// whose function reaches an overridden function through its declared inputs (as of the
-    /// request's asof). Such a cell is evaluated in the scope and never answered from the memo
-    /// or the store. Always false outside a scenario, and for a stored cell (its own override
+    /// whose function reaches a function of a changed cell at any depth, a function a name meant earlier and one read by its
+    /// hash included. Such a cell is evaluated in the scope and never answered from the memo
+    /// or the store: whether what it was found to rest on is changed does not decide it, since a row that enters a list is
+    /// in no receipt. Always false outside a scenario, and for a stored cell (its own override
     /// is the only change it can have).
     fn dependent(&mut self, cell: &Cell, desc: &FunctionDescriptor) -> Result<bool, EvalError> {
-        self.reaches(&cell.function_name(), desc)
+        self.reaches(&cell.function_name(), &cell.fn_hash, desc)
     }
 
-    /// [`dependent`](Req::dependent), for every cell of the function `fn_name`.
-    fn reaches(&mut self, fn_name: &str, desc: &FunctionDescriptor) -> Result<bool, EvalError> {
+    /// [`dependent`](Req::dependent), for every cell of the function `fn_name` at `fn_hash`.
+    fn reaches(&mut self, fn_name: &str, fn_hash: &str, desc: &FunctionDescriptor) -> Result<bool, EvalError> {
         let Some(scope) = self.scope.clone() else { return Ok(false) };
         if scope.recalculated {
             return Ok(desc.lang != STORED);
         }
-        if desc.lang == STORED || scope.affected.is_empty() {
+        if desc.lang == STORED || scope.is_empty() {
             return Ok(false);
         }
-        let closure = self.closure(fn_name)?;
-        Ok(closure.iter().any(|n| scope.affected.contains(n)))
+        let reached = self.closure(fn_name, fn_hash)?;
+        Ok(scope.changes_one_of(&reached))
     }
 
-    /// The function names `fn_name` reaches through declared inputs (itself included), each
-    /// resolved as of the request's asof; cached per request.
-    fn closure(&mut self, fn_name: &str) -> Result<Arc<HashSet<String>>, EvalError> {
-        if let Some(c) = self.closures.get(fn_name) {
+    /// The function names that `fn_name` reaches (itself included), by any function it meant and as `fn_hash`, as of the
+    /// request's asof; cached per request.
+    fn closure(&mut self, fn_name: &str, fn_hash: &str) -> Result<Arc<HashSet<String>>, EvalError> {
+        let key = (fn_name.to_string(), fn_hash.to_string());
+        if let Some(c) = self.closures.get(&key) {
             return Ok(c.clone());
         }
         let asof = self.asof.clone();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut todo = vec![fn_name.to_string()];
-        while let Some(name) = todo.pop() {
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            let Some(hash) = self.resolve(&name, &asof)? else { continue };
-            let Some(d) = self.eng.descriptor_of(&hash).map_err(eng_eval)? else { continue };
-            todo.extend(d.inputs.iter().cloned());
-        }
-        let closure = Arc::new(seen);
-        self.closures.insert(fn_name.to_string(), closure.clone());
+        // The function itself too: one read by its hash may be bound to the name by no binding known here.
+        let names = self.reads_below(fn_name, Some(fn_hash), &asof, |_| false)?.unwrap_or_default();
+        let closure = Arc::new(names);
+        self.closures.insert(key, closure.clone());
         Ok(closure)
     }
 
@@ -1068,63 +1054,82 @@ impl<'e> Req<'e> {
         if let Some(known) = self.stops.get(&key) {
             return Ok(*known);
         }
-        let can = self.reaches_stop(fn_name, asof)?;
+        // What another mesh's function reads may not all be known here: it is taken as one that can (SPEC 9.6).
+        let can = self.reads_below(fn_name, None, asof, |body| body.is_none_or(|b| b.own))?.is_none();
         self.stops.insert(key, can);
         Ok(can)
     }
 
-    /// [`Req::can_stop`], worked out: each name and each function once.
-    fn reaches_stop(&self, fn_name: &str, asof: &str) -> Result<bool, EvalError> {
+    /// The names of what a read by the name `fn_name` as of `asof` may reach at any depth, itself included: by a name, any
+    /// function bound to it at or before `asof` (a read as of an earlier time meets one), and by a pin, the function of that
+    /// hash; and by the function `pinned`, if any. Each name and each computed function once. `ends` is told what each body
+    /// says, or `None` for a function that is not known here, and ends the walk when it says so: then none is given.
+    fn reads_below(
+        &mut self,
+        fn_name: &str,
+        pinned: Option<&str>,
+        asof: &str,
+        ends: impl Fn(Option<&Stopping>) -> bool,
+    ) -> Result<Option<HashSet<String>>, EvalError> {
         let mut names: HashSet<String> = HashSet::from([fn_name.to_string()]);
         let mut hashes: HashSet<String> = HashSet::new();
         let mut read = vec![fn_name.to_string()];
+        let mut pinned = pinned.map(str::to_string);
         while let Some(name) = read.pop() {
-            let mut todo = self.eng.store.bound_functions(&name, asof).map_err(store_err("bound_functions"))?;
-            // What another mesh's function reads may not all be known here: it is taken as one that can (SPEC 9.6).
-            if todo.is_empty() && host_of(&name) != self.eng.host {
-                return Ok(true);
+            let mut todo = self.bound_to(&name, asof)?.to_vec();
+            todo.extend(pinned.take());
+            if todo.is_empty() && host_of(&name) != self.eng.host && ends(None) {
+                return Ok(None);
             }
             while let Some(hash) = todo.pop() {
                 if !hashes.insert(hash.clone()) {
                     continue;
                 }
-                let Some(desc) = self.eng.descriptor_of(&hash).map_err(eng_eval)? else { return Ok(true) };
+                let Some(desc) = self.eng.descriptor_of(&hash).map_err(eng_eval)? else {
+                    if ends(None) {
+                        return Ok(None);
+                    }
+                    continue;
+                };
                 if desc.lang == STORED {
                     continue;
                 }
                 let body = self.eng.stopping(&hash, &desc);
-                if body.own {
-                    return Ok(true);
+                if ends(Some(&*body)) {
+                    return Ok(None);
                 }
                 todo.extend(body.pinned.iter().cloned());
                 read.extend(desc.inputs.iter().filter(|n| names.insert((*n).clone())).cloned());
             }
         }
-        Ok(false)
+        Ok(Some(names))
     }
 
-    /// The scenario's override of cell `id`, if any.
-    pub(crate) fn overridden(&self, id: &str) -> Option<(Cell, Scalar)> {
-        self.scope.as_ref().and_then(|s| s.values.get(id).cloned())
-    }
-
-    /// The lists that the evaluation of cell `id` read, itself or below it, and that the scenario does not reach.
-    pub(crate) fn lists_missed_by(&self, id: &str) -> Vec<ListMissed> {
-        ListMissed::merged(self.lists_below(&self.asof, id).map(|i| self.lists_missed[*i].clone()))
-    }
-
-    /// The places in [`Req::lists_missed`] of the lists below cell `id` as of `asof`.
-    fn lists_below(&self, asof: &str, id: &str) -> impl Iterator<Item = &usize> {
-        self.missed_cells.get(asof).and_then(|m| m.get(id)).into_iter().flatten()
-    }
-
-    /// Those of a list read as of `asof`: itself, and what is below its members.
-    fn lists_of(&self, asof: &str, s: &SliceRead) -> BTreeSet<usize> {
-        if self.lists_missed.is_empty() {
-            return BTreeSet::new();
+    /// The functions the name `fn_name` was ever bound to at or before `asof` (one query for each in a request).
+    fn bound_to(&mut self, fn_name: &str, asof: &str) -> Result<Arc<Vec<String>>, EvalError> {
+        let key = (fn_name.to_string(), asof.to_string());
+        if let Some(known) = self.bound.get(&key) {
+            return Ok(known.clone());
         }
-        let own = self.missed_lists.get(&(asof.to_string(), s.key.clone()));
-        own.into_iter().chain(s.member_ans.iter().flat_map(|a| self.lists_below(asof, &a.id))).copied().collect()
+        let found = self.eng.store.bound_functions(fn_name, asof).map_err(store_err("bound_functions"))?;
+        let found = Arc::new(found);
+        self.bound.insert(key, found.clone());
+        Ok(found)
+    }
+
+    /// The scenario it evaluates in, if any.
+    pub(crate) fn scenario(&self) -> Option<&Scope> {
+        self.scope.as_deref()
+    }
+
+    /// The answer the scenario itself gives `cell`, its id `id`, as of `asof`: the value it holds there, or that it holds none,
+    /// as a withdrawn one. None for a cell the scenario does not change.
+    fn scenario_done(&self, cell: &Cell, id: &str, asof: &str) -> Option<Done> {
+        let scope = self.scenario()?;
+        match scope.value_of(id) {
+            Some(value) => Some(Done::Value(self.override_answer(cell, value.clone(), asof))),
+            None => scope.empties(id, cell).then_some(Done::NotCovered),
+        }
     }
 
     /// The answer of an overridden cell: its value, unsigned, valid from the asof on.
@@ -1219,8 +1224,7 @@ impl<'e> Req<'e> {
         if let Some(d) = self.done_at(asof, id) {
             return Ok(Lookup::Ready(d.clone()));
         }
-        if let Some((c, value)) = self.overridden(id) {
-            let d = Done::Value(self.override_answer(&c, value, asof));
+        if let Some(d) = self.scenario_done(cell, id, asof) {
             self.set_done(asof, id, d.clone());
             return Ok(Lookup::Ready(d));
         }
@@ -1584,8 +1588,8 @@ impl<'e> Req<'e> {
             return Ok(d.clone());
         }
         for p in self.scope_order(&cell)? {
-            // An overridden cell's answer is the override, given by `lookup` (not evaluated here).
-            if self.done_at(&p.asof, &p.id).is_some() || self.overridden(&p.id).is_some() {
+            // A changed cell's answer is the scenario's, given by `lookup` (not evaluated here).
+            if self.done_at(&p.asof, &p.id).is_some() || self.scenario_done(&p.cell, &p.id, &p.asof).is_some() {
                 continue;
             }
             // A cycle here is an artifact of the order (the receipts were made at other
@@ -1680,7 +1684,7 @@ impl<'e> Req<'e> {
     fn scope_lists(&mut self, slice: &Slice) -> Result<bool, EngineError> {
         let Some(d) = self.eng.descriptor_of(slice.fn_hash())? else { return Ok(false) };
         let name = slice.function_name();
-        self.reaches(&name, &d).map_err(|e| engine_error(e, slice.id()))
+        self.reaches(&name, slice.fn_hash(), &d).map_err(|e| engine_error(e, slice.id()))
     }
 
     /// The cell of the receipt `hash`, when it is a dependent computed one.
@@ -2621,13 +2625,13 @@ impl<'e> Req<'e> {
         let fn_hash = slice.fn_hash().to_string();
         let computed = desc.lang != STORED;
         let keys: Option<Arc<KeySet>> = given.and_then(|g| g.keys.clone());
-        if let (true, Some(scope)) = (keys.is_some() || slice.value_part().is_some(), self.scope.clone()) {
-            // A scenario changes the slice of cells, whose id its overrides name: the rows with a value, or at keys, are taken
-            // from it as the scenario leaves it. Worked out anew, a value slice comes so from the versions, not from what
+        if !computed && self.scope.as_ref().is_some_and(|s| s.recalculated) {
+            // Worked out anew, a value slice and a read at keys come from the versions of the slice of cells, not from what
             // the store keeps by value.
-            let cells = slice.value_part().map_or(&*slice, |(cells, _)| cells).clone();
-            if !computed && scope.touches(&cells) {
-                return self.taken_from_whole(fn_name, slice, Arc::new(cells), desc, spec, keys, id, asof);
+            let cells = slice.value_part().map(|(cells, _)| cells.clone());
+            if keys.is_some() || cells.is_some() {
+                let cells = Arc::new(cells.unwrap_or_else(|| (*slice).clone()));
+                return self.taken_from_whole(fn_name, slice, cells, desc, spec, keys, id, asof);
             }
         }
         let mut members = Vec::new();
@@ -2670,7 +2674,6 @@ impl<'e> Req<'e> {
                 // member that stopped ends it, once those before it are answered: the first in key order
                 // is the answer.
                 let mut through = false;
-                let mut below = BTreeSet::new();
                 // What was looked at, for the walk of a way, when the read fails.
                 let mut looked = Vec::new();
                 for cell in cells {
@@ -2678,9 +2681,6 @@ impl<'e> Req<'e> {
                     let found = self.lookup(&cell, &id, desc.clone(), asof)?;
                     if self.ways.is_some() {
                         looked.push((id.clone(), cell.clone()));
-                    }
-                    if !self.lists_missed.is_empty() {
-                        below.extend(self.lists_below(asof, &id).copied());
                     }
                     let known = match found {
                         Lookup::Ready(Done::Value(a)) => {
@@ -2712,7 +2712,7 @@ impl<'e> Req<'e> {
                 }
                 if let Some(fa) = stopped {
                     self.looked = looked;
-                    return Ok(SliceOutcome::Stopped(fa, below));
+                    return Ok(SliceOutcome::Stopped(fa));
                 }
                 if let Some(mut known) = absent {
                     self.looked = looked;
@@ -2720,7 +2720,7 @@ impl<'e> Req<'e> {
                     if through {
                         known = member_ans.iter().map(|a| a.lo.clone()).fold(known, String::max);
                     }
-                    return Ok(SliceOutcome::Absent(known, below));
+                    return Ok(SliceOutcome::Absent(known));
                 }
                 for a in &member_ans {
                     members.push(MemberRec {
@@ -2838,19 +2838,8 @@ impl<'e> Req<'e> {
                     seen_seq = 0;
                 }
                 hi = if self.eng.memo.enabled() && changed { Some(just_after(asof)) } else { None };
-                match self.scope.clone() {
-                    // Nothing of its column is changed by the scenario: it was looked at above.
-                    Some(_) if keys.is_some() || matches!(spec, Spec::Valued { .. }) => {}
-                    Some(scope) => {
-                        let pattern = match &spec {
-                            Spec::Cells { pattern } => Some(pattern),
-                            Spec::Versions { .. } | Spec::Valued { .. } => None,
-                        };
-                        if let Some(n) = apply_scope(&scope, &slice, pattern, asof, &mut members) {
-                            self.missed_lists.insert(key.clone(), self.lists_missed.len());
-                            self.lists_missed.push(n);
-                        }
-                    }
+                match &self.scope {
+                    Some(scope) => apply_scope(scope, &slice, &spec, keys.as_deref(), asof, &mut members),
                     None if !changed => keep = cleared,
                     None => {}
                 }
@@ -2860,7 +2849,7 @@ impl<'e> Req<'e> {
                 };
                 if keys.as_ref().is_some_and(|k| lacks_member(k, &members)) {
                     self.look_at(&slice, &members);
-                    return Ok(SliceOutcome::NoMember(withdrawn_at, BTreeSet::new()));
+                    return Ok(SliceOutcome::NoMember(withdrawn_at));
                 }
                 lo = members
                     .iter()
@@ -2950,8 +2939,8 @@ impl<'e> Req<'e> {
         Ok(n)
     }
 
-    /// The value slice `slice`, or the slice `slice` at `keys`, in a scenario that may change its column: the members of the
-    /// slice of cells `cells` as the scenario leaves it (`lists_missed` names that one), and of them those with the value or at
+    /// The value slice `slice`, or the slice `slice` at `keys`, in a request that works everything out anew
+    /// ([`Engine::recheck`]): of the members of the slice of cells `cells` those with the value or at
     /// the keys. `id` is the key it is found by in the request. The members passed over count as work.
     #[allow(clippy::too_many_arguments)]
     fn taken_from_whole(
@@ -2977,22 +2966,16 @@ impl<'e> Req<'e> {
             |m: &&MemberRec| value.is_none_or(|v| m.value == *v) && keys.as_ref().is_none_or(|k| k.contains(&m.args));
         let members: Vec<MemberRec> = all.members.iter().filter(taken).cloned().collect();
         self.budget.work((all.members.len() - members.len()) as u64)?;
-        // Worked out anew nothing reads the times, and what the store keeps by value is not asked.
-        let anew = self.scope.as_ref().is_some_and(|s| s.recalculated);
-        let withdrawn = if anew { None } else { self.left_out(&slice, keys.as_deref(), asof)? };
         if keys.as_ref().is_some_and(|k| lacks_member(k, &members)) {
             self.look_at(&slice, &members);
-            return Ok(SliceOutcome::NoMember(withdrawn, self.lists_of(asof, &all)));
+            return Ok(SliceOutcome::NoMember(None));
         }
         let mut hashes: Vec<String> = members.iter().map(|m| m.hash.clone()).collect();
         hashes.sort();
         hashes.dedup();
         let manifest = Manifest::new((*slice).clone(), hashes).map_err(EvalError::InvalidInput)?;
         let place = (asof.to_string(), id.clone());
-        if let Some(n) = self.missed_lists.get(&(asof.to_string(), all.key.clone())).copied() {
-            self.missed_lists.insert(place.clone(), n);
-        }
-        let left = withdrawn.as_ref();
+        // Nothing reads the times of one worked out anew: what left it is not asked.
         let s = Arc::new(SliceRead {
             watch: Arc::new(Watch { key: id.clone(), slice: slice.clone(), keys }),
             key: id,
@@ -3002,13 +2985,13 @@ impl<'e> Req<'e> {
             fn_name: fn_name.to_string(),
             fn_hash: slice.fn_hash().to_string(),
             computed: false,
-            tx: members.iter().map(|m| m.recorded.clone()).chain(left.map(|w| w.0.clone())).max(),
-            lo: members.iter().map(|m| m.asof.clone()).chain(left.map(|w| w.1.clone())).max(),
+            tx: members.iter().map(|m| m.recorded.clone()).max(),
+            lo: members.iter().map(|m| m.asof.clone()).max(),
             hi: all.hi.clone(),
             set: Some(manifest),
             seen_seq: 0,
             licences: OnceLock::new(),
-            withdrawn,
+            withdrawn: None,
             stands: None,
             recorded: AtomicBool::new(false),
             asof: asof.to_string(),
@@ -3342,7 +3325,6 @@ impl<'e> Req<'e> {
             asof_read: false,
             fault_deps: Vec::new(),
             unmemo: false,
-            lists_missed: BTreeSet::new(),
             passed,
         };
         let (result, also) =
@@ -3360,13 +3342,9 @@ impl<'e> Req<'e> {
             asof_read,
             fault_deps,
             unmemo,
-            lists_missed,
             passed,
             ..
         } = reader;
-        if !lists_missed.is_empty() && !matches!(stop, Some(Stop::Pending(_))) {
-            self.missed_cells.entry(f.asof.clone()).or_default().insert(f.id.clone(), lists_missed);
-        }
         // The other rows the evaluation computed (`also_computed`): answered after the request's cell, where the
         // request stores what it answers.
         if !also.is_empty() && !self.stores_nothing() && stop.is_none() {
@@ -4320,73 +4298,52 @@ struct Child {
     desc: Arc<FunctionDescriptor>,
 }
 
-/// Applies a scenario to the members of a stored slice read as of `asof`: the removed members
-/// go, the value overrides of members apply, and the added members come (sorted by cell id).
-/// Gives what the scenario changes elsewhere and not here, when no override names this slice (of cells matching `pattern`,
-/// none for a slice of versions).
+/// Applies a scenario to the members of a slice of a stored function (`spec`; at `keys`, when it is read there) as of
+/// `asof`: they are those recorded without every cell the scenario changes, and every cell it gives a value that belongs to
+/// the slice, by its arguments, its value and its keys; sorted by cell id. The versions of a cell stay as recorded, but for
+/// the value given to the cell.
 fn apply_scope(
     scope: &Scope,
     slice: &Slice,
-    pattern: Option<&SlicePattern>,
+    spec: &Spec,
+    keys: Option<&KeySet>,
     asof: &str,
     members: &mut Vec<MemberRec>,
-) -> Option<ListMissed> {
-    let ov = scope.slices.get(slice.id());
-    if let Some(list) = ov.and_then(|o| o.members.as_ref()) {
-        // A members override replaces the whole member set: the stored members are left out.
-        members.clear();
-        members.extend(list.iter().map(|(c, v)| override_member(c, v, asof, scope)));
-        members.sort_by(|a, b| a.id.cmp(&b.id));
-        return None;
-    }
-    if let Some(o) = ov {
-        members.retain(|m| !o.remove.contains(&m.id));
-    }
-    let (mut changed, mut not_removed) = (HashSet::new(), Vec::new());
-    for m in members.iter_mut() {
-        if let Some(c) = scope.gone.get(&m.id) {
-            not_removed.push(c.clone());
+) {
+    let pattern = match spec {
+        Spec::Cells { pattern } | Spec::Valued { pattern } => pattern,
+        Spec::Versions { .. } => {
+            for m in members.iter_mut() {
+                if let Some(v) = scope.value_of(&m.id) {
+                    m.value = v.clone();
+                    m.hash = scoped_hash(&m.id, v);
+                    m.scoped = true;
+                }
+            }
+            return;
         }
-        if let Some((_, v)) = scope.values.get(&m.id) {
-            changed.insert(m.id.clone());
-            m.value = v.clone();
-            m.hash = scoped_hash(&m.id, v);
-            m.scoped = true;
+    };
+    let leaves = scope.leaves(slice);
+    members.retain(|m| leaves(&m.id, &m.args));
+    let value = slice.value_part().map(|(_, value)| value);
+    for c in scope.given_to(slice, pattern) {
+        let Some(v) = &c.value else { continue };
+        if value.is_some_and(|value| v != value) || keys.is_some_and(|k| !k.contains(&c.cell.args)) {
+            continue;
         }
-    }
-    if let Some(o) = ov {
-        for (c, v) in &o.add {
-            members.push(override_member(c, v, asof, scope));
-        }
+        let id = c.cell.id();
+        members.push(MemberRec {
+            hash: scoped_hash(&id, v),
+            id,
+            value: v.clone(),
+            args: c.cell.args.clone(),
+            tx: asof.to_string(),
+            asof: asof.to_string(),
+            recorded: asof.to_string(),
+            scoped: true,
+        });
     }
     members.sort_by(|a, b| a.id.cmp(&b.id));
-    let pattern = pattern.filter(|_| ov.is_none())?;
-    let name = slice.function_name();
-    let not_added = scope
-        .values
-        .iter()
-        .filter(|(id, (c, _))| {
-            c.fn_hash == slice.fn_hash() && !changed.contains(*id) && holds(pattern, c) && c.function_name() == name
-        })
-        .map(|(_, (c, _))| c.clone())
-        .collect();
-    ListMissed::new(slice, not_added, not_removed)
-}
-
-/// An overridden member of a slice, as the scenario reads it (its value in the scope).
-fn override_member(c: &Cell, v: &Scalar, asof: &str, scope: &Scope) -> MemberRec {
-    let id = c.id();
-    let value = scope.values.get(&id).map_or_else(|| v.clone(), |x| x.1.clone());
-    MemberRec {
-        hash: scoped_hash(&id, &value),
-        id,
-        value,
-        args: c.args.clone(),
-        tx: asof.to_string(),
-        asof: asof.to_string(),
-        recorded: asof.to_string(),
-        scoped: true,
-    }
 }
 
 /// A cell's canonical call, as a cycle's path names it (SPEC 5.8): `<ns>/<fn>(<label>: <literal>,
@@ -4478,8 +4435,6 @@ struct Reader<'r, 'e> {
     /// A fault rests on something that is not a cell's fault (an absent slice member, which
     /// has no memo entry of its own): not memoised.
     unmemo: bool,
-    /// The lists read, here or below what was read, that the scenario does not reach (their places in [`Req::lists_missed`]).
-    lists_missed: BTreeSet<usize>,
     /// While a way is walked: what was read, that which gave no value included.
     passed: Option<Vec<Passed>>,
 }
@@ -4591,9 +4546,6 @@ impl Reader<'_, '_> {
             passed.push(Passed::Cell { id: id.clone(), cell: cell.clone(), at: at.map(str::to_string), pinned });
         }
         let found = self.req.lookup(&cell, &id, desc, &when)?;
-        if !self.req.lists_missed.is_empty() {
-            self.lists_missed.extend(self.req.lists_below(&when, &id).copied());
-        }
         match found {
             Lookup::Ready(Done::Value(a)) => {
                 let input = Input::new(a.value.clone(), a.hash.clone(), a.tx.clone(), a.asof.clone());
@@ -4645,7 +4597,6 @@ impl Reader<'_, '_> {
             SliceOutcome::Ready(s) => {
                 // 1 + members, once the members are obtained.
                 self.budget.charge_shared(1 + s.members.len() as u64)?;
-                self.lists_missed.extend(self.req.lists_of(&asof, &s));
                 self.read.insert((s.entry.clone(), s.keys().map(|_| s.key.clone())), Rd::Slice(s.clone()));
                 Ok(s)
             }
@@ -4653,22 +4604,19 @@ impl Reader<'_, '_> {
                 self.stop = Some(Stop::Pending(list));
                 Err(EvalError::Suspended)
             }
-            SliceOutcome::Absent(known, below) => {
-                self.lists_missed.extend(below);
+            SliceOutcome::Absent(known) => {
                 self.fault(&known, None);
                 Err(EvalError::Fault(Fault::Absent))
             }
             // The fault rests on what no input names: on there being no such cell at the keys. So neither it nor what a runtime
             // puts in its place is kept, in the memo or as a computed version (`Reader::fault` with no cell).
-            SliceOutcome::NoMember(left, below) => {
-                self.lists_missed.extend(below);
+            SliceOutcome::NoMember(left) => {
                 let (tx, known) = left.unzip();
                 self.fault_tx = self.fault_tx.take().max(tx);
                 self.fault(known.as_deref().unwrap_or(MIN_INSTANT), None);
                 Err(EvalError::Fault(Fault::Absent))
             }
-            SliceOutcome::Stopped(fa, below) => {
-                self.lists_missed.extend(below);
+            SliceOutcome::Stopped(fa) => {
                 // It rests on the members before the one that stopped as well, which have no entry here: not memoised.
                 self.unmemo = true;
                 self.fault(&fa.known, Some(fa.clone()));

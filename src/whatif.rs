@@ -2,25 +2,28 @@
 //! an asof with overrides in place, and writes nothing. The solver ([`Solve`]) finds the value
 //! of one number cell that makes another equal a number, by bisection.
 //!
+//! The overrides are reduced to one table ([`Changes`]): for each cell they change, the value it holds, or that it holds
+//! none. Every read a changed cell belongs to sees that, a list as a cell read alone, whichever list the change was written
+//! under. Overrides that contradict each other are refused ([`OverrideConflict`]).
+//!
 //! A scenario answer is not an [`Answer`](crate::Answer): it has no receipt and is never
 //! stored, signed or memoised. Cells that do not depend on the overrides answer as `get` would,
 //! from the memo and the store; the dependent ones are evaluated in the request's scope.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
 use datumesh_core::{
-    lexical, Arg, Cell, CellRef, Error as CoreError, ErrorCode, FunctionDescriptor, Scalar, Slice, Type,
+    lexical, Arg, Args, Cell, CellRef, Error as CoreError, ErrorCode, FunctionDescriptor, Scalar, Slice, Type,
 };
 
 use crate::check::{check_args, check_no_slice};
 use crate::engine::{Engine, STORED};
 use crate::error::{EngineError, Stopped, StoreError};
-use crate::eval::{Done, Evaluated, Req};
+use crate::eval::{canonical_call, Done, Evaluated, Req};
 use crate::runtime::{Budget, Pattern, SlicePattern};
-use crate::slice::cells_slice;
+use crate::slice::{cells_slice, holds, spec_of, Spec};
 
 /// The most overrides a scenario may have (SPEC 5.9).
 const MAX_OVERRIDES: usize = 64;
@@ -43,20 +46,22 @@ impl Overrides {
         Overrides::default()
     }
 
-    /// `cell` answers `value` (of the function's return type) in the scenario.
+    /// `cell` answers `value` (of the function's return type) in the scenario, and is in every list it belongs to, a
+    /// recorded cell or not.
     pub fn value(mut self, cell: CellRef, value: Scalar) -> Overrides {
         self.items.push(Override::Value { cell, value });
         self
     }
 
     /// The members of the stored slice `slice` (a cell reference with its open arguments left
-    /// open) change: `add` are new members with their values, `remove` are members that go.
+    /// open) change: `add` are new members with their values, `remove` are members that go. The slice only bounds the cells
+    /// written under it: every other list they belong to changes too, and a removed cell has no value read alone.
     pub fn slice(self, slice: CellRef, add: Vec<(CellRef, Scalar)>, remove: Vec<CellRef>) -> Overrides {
         self.slice_full(slice, None, add, remove)
     }
 
     /// The members of the stored slice `slice` become exactly `members` (cells and their values,
-    /// possibly none): the stored members are not read. Since 0.6.0 (SPEC 5.9).
+    /// possibly none): the stored members left out hold no value, in no list. Since 0.6.0 (SPEC 5.9).
     pub fn slice_members(self, slice: CellRef, members: Vec<(CellRef, Scalar)>) -> Overrides {
         self.slice_full(slice, Some(members), Vec::new(), Vec::new())
     }
@@ -123,9 +128,10 @@ pub struct ScenarioAnswer {
     pub overrides: Vec<ScenarioOverride>,
     /// The solved cell and the value found for it, when the request had a solve.
     pub solved: Option<(Cell, Scalar)>,
-    /// The lists the figure read (and the solve's target) that the overrides do not reach, though a cell they change
-    /// belongs there; sorted by the list's id. Not empty: the value may leave out what the scenario means. Provisional.
-    pub lists_missed: Vec<ListMissed>,
+    /// The cells of recorded functions to which the scenario gives a value and that have none recorded as of the asof, each
+    /// once, in the order the overrides were given and the cells in each of them, a solve's `vary` last: they were counted
+    /// in every list they belong to, so a mistyped key is seen here. Provisional.
+    pub new_cells: Vec<Cell>,
     /// What its evaluation found, so that its checks ([`Engine::checks`]) evaluate nothing twice.
     pub(crate) evaluated: Kept,
 }
@@ -152,54 +158,26 @@ impl Kept {
     }
 }
 
-/// What a solve gives: the requested cell's value, the varied cell with the value found for it, the lists not reached, and
-/// what the last evaluation found.
-type Solved = (Scalar, Option<(Cell, Scalar)>, Vec<ListMissed>, Kept);
+/// What a solve gives: the requested cell's value, the varied cell with the value found for it, and what the last evaluation
+/// found.
+type Solved = (Scalar, Option<(Cell, Scalar)>, Kept);
 
-/// A list of a stored function that a scenario's figure read and that no override names, though a cell that the scenario
-/// changes belongs to it: a slice override changes the one slice it names, no other. Provisional.
+/// Two overrides of a scenario that cannot both hold ([`Engine::override_conflict`]); its text says so and names the cell.
+/// Provisional.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
-pub struct ListMissed {
-    /// The list as it was read.
-    pub list: Slice,
-    /// The cells of the list to which the scenario gives a value and that are no members of it, sorted by cell id.
-    pub not_added: Vec<Cell>,
-    /// The cells the scenario takes out of another list and that are still members of this one, sorted by cell id.
-    pub not_removed: Vec<Cell>,
+pub struct OverrideConflict {
+    /// The cell.
+    pub cell: Cell,
+    /// The code the scenario is refused with ([`EngineError::Override`]): `E_CANON_ARG_DUPLICATE` for two value overrides, or two different values,
+    /// `E_SLICE_MEMBER` for a value and none.
+    pub code: &'static str,
+    why: String,
 }
 
-impl ListMissed {
-    /// `None` when both are empty.
-    pub(crate) fn new(list: &Slice, mut not_added: Vec<Cell>, mut not_removed: Vec<Cell>) -> Option<ListMissed> {
-        if not_added.is_empty() && not_removed.is_empty() {
-            return None;
-        }
-        for cells in [&mut not_added, &mut not_removed] {
-            cells.sort_by_cached_key(Cell::id);
-            cells.dedup();
-        }
-        Some(ListMissed { list: list.clone(), not_added, not_removed })
-    }
-
-    /// `found` with each list once, by its id.
-    pub(crate) fn merged(found: impl IntoIterator<Item = ListMissed>) -> Vec<ListMissed> {
-        let mut by_id: BTreeMap<String, ListMissed> = BTreeMap::new();
-        for n in found {
-            let n = match by_id.remove(n.list.id()) {
-                None => n,
-                Some(mut held) => {
-                    held.not_added.extend(n.not_added);
-                    held.not_removed.extend(n.not_removed);
-                    match ListMissed::new(&held.list, held.not_added, held.not_removed) {
-                        Some(both) => both,
-                        None => continue,
-                    }
-                }
-            };
-            by_id.insert(n.list.id().to_string(), n);
-        }
-        by_id.into_values().collect()
+impl fmt::Display for OverrideConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", canonical_call(&self.cell), self.why)
     }
 }
 
@@ -243,46 +221,245 @@ impl ScenarioOverride {
     }
 }
 
-/// The overrides of one scenario, validated and resolved, as the evaluation reads them.
+/// What a scenario says of one cell: that it holds `value`, or none.
+#[derive(Debug)]
+pub(crate) struct Changed {
+    id: String,
+    pub(crate) cell: Cell,
+    pub(crate) value: Option<Scalar>,
+}
+
+/// What the overrides of a scenario change, cell by cell, whichever override says it.
+#[derive(Debug, Default)]
+pub(crate) struct Changes {
+    /// By cell id.
+    cells: HashMap<String, Arc<Changed>>,
+    /// The names of the functions it changes a cell of.
+    functions: HashSet<String>,
+    /// The cells given a value, by their function (its name and its hash).
+    given: HashMap<(String, String), Column>,
+    /// The slices whose whole member set is given: a cell of one that is given no value holds none.
+    whole: Vec<(Slice, SlicePattern)>,
+}
+
+/// The cells of one function that a scenario gives a value.
+#[derive(Debug, Default)]
+struct Column {
+    all: Vec<Arc<Changed>>,
+    /// The places in `all` of those with an argument's value: a list looks only among those with one of its bound values.
+    by_arg: HashMap<String, HashMap<Scalar, Vec<usize>>>,
+}
+
+impl Column {
+    /// Those whose arguments are `pattern`'s.
+    fn of<'a>(&'a self, pattern: &'a SlicePattern) -> impl Iterator<Item = &'a Arc<Changed>> {
+        let mut least: Option<&[usize]> = None;
+        for (k, p) in pattern {
+            let Pattern::Value(v) = p else { continue };
+            let places = self.by_arg.get(k).and_then(|m| m.get(v)).map_or(&[][..], Vec::as_slice);
+            if least.is_none_or(|l| places.len() < l.len()) {
+                least = Some(places);
+            }
+        }
+        let places = least.map_or_else(|| (0..self.all.len()).collect(), <[usize]>::to_vec);
+        places.into_iter().map(move |i| &self.all[i]).filter(move |c| holds(pattern, &c.cell.args))
+    }
+}
+
+impl Changes {
+    fn put(&mut self, id: String, cell: Cell, value: Option<Scalar>) {
+        self.functions.insert(cell.function_name());
+        let given = value.is_some();
+        let c = Arc::new(Changed { id: id.clone(), cell, value });
+        if given {
+            let column = self.given.entry((c.cell.function_name(), c.cell.fn_hash.clone())).or_default();
+            let place = column.all.len();
+            for (k, a) in &c.cell.args {
+                if let Some(v) = a.scalar() {
+                    column.by_arg.entry(k.clone()).or_default().entry(v.clone()).or_default().push(place);
+                }
+            }
+            column.all.push(c.clone());
+        }
+        self.cells.insert(id, c);
+    }
+}
+
+/// What one scenario changes, as the evaluation reads it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Scope {
-    /// The overridden cells, by cell id.
-    pub(crate) values: HashMap<String, (Cell, Scalar)>,
-    /// The overridden slices, by slice id.
-    pub(crate) slices: HashMap<String, SliceOverride>,
-    /// The names of the overridden functions.
-    pub(crate) affected: HashSet<String>,
-    /// The cells an override takes out of a list, by cell id.
-    pub(crate) gone: Arc<HashMap<String, Cell>>,
+    changes: Arc<Changes>,
+    /// The cell a solve varies, with the value tried: it stands before what `changes` says of the cell.
+    varied: Option<Arc<Changed>>,
     /// No scenario, but every computed cell evaluated ([`Engine::recheck`]): nothing held answers for one.
     pub(crate) recalculated: bool,
 }
 
-/// A slice override: the members added, and the cell ids of those removed.
-#[derive(Clone, Debug)]
-pub(crate) struct SliceOverride {
-    pub(crate) add: Vec<(Cell, Scalar)>,
-    pub(crate) remove: HashSet<String>,
-    /// The whole member set, when the override replaces it (`members`).
-    pub(crate) members: Option<Vec<(Cell, Scalar)>>,
-}
-
 impl Scope {
-    /// Whether the scenario may change the members of a slice of cells: an override names it, or gives a value to a cell of its
-    /// function or takes one out of a list. Always, when everything is worked out anew.
-    pub(crate) fn touches(&self, cells: &Slice) -> bool {
-        self.recalculated
-            || self.slices.contains_key(cells.id())
-            || self.values.values().any(|(c, _)| c.fn_hash == cells.fn_hash())
-            || self.gone.values().any(|c| c.fn_hash == cells.fn_hash())
+    /// Every computed cell evaluated, with nothing changed.
+    pub(crate) fn recalculated() -> Scope {
+        Scope { recalculated: true, ..Scope::default() }
     }
 
-    /// This scope with `cell` overridden to `value` as well (the solver's trial values).
-    pub(crate) fn with_value(&self, cell: Cell, value: Scalar) -> Scope {
-        let mut s = self.clone();
-        s.affected.insert(cell.function_name());
-        s.values.insert(cell.id(), (cell, value));
-        s
+    /// This scope with `cell` holding `value` as well (the solver's trial values).
+    fn with_value(&self, cell: Cell, value: Scalar) -> Scope {
+        Scope { varied: Some(Arc::new(Changed { id: cell.id(), cell, value: Some(value) })), ..self.clone() }
+    }
+
+    /// Whether it changes no cell.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.varied.is_none() && self.changes.functions.is_empty()
+    }
+
+    /// Whether it changes a cell of one of the functions `names`.
+    pub(crate) fn changes_one_of(&self, names: &HashSet<String>) -> bool {
+        self.changes.functions.iter().any(|n| names.contains(n))
+            || self.varied.as_ref().is_some_and(|c| names.contains(&c.cell.function_name()))
+    }
+
+    /// The change written for the cell `id` itself.
+    fn written(&self, id: &str) -> Option<&Changed> {
+        self.varied.as_ref().filter(|c| c.id == id).or_else(|| self.changes.cells.get(id)).map(|c| &**c)
+    }
+
+    /// The value it gives the cell `id`, if it gives one.
+    pub(crate) fn value_of(&self, id: &str) -> Option<&Scalar> {
+        self.written(id).and_then(|c| c.value.as_ref())
+    }
+
+    /// Whether the cell `cell`, its id `id`, holds no value in it.
+    pub(crate) fn empties(&self, id: &str, cell: &Cell) -> bool {
+        match self.written(id) {
+            Some(c) => c.value.is_none(),
+            None => self.changes.whole.iter().any(|(s, pattern)| {
+                s.fn_hash() == cell.fn_hash && s.function_name() == cell.function_name() && holds(pattern, &cell.args)
+            }),
+        }
+    }
+
+    /// Whether a cell of the function of `slice`, by its id and arguments, holds what is recorded: it changes it in no way.
+    pub(crate) fn leaves<'a>(&'a self, slice: &Slice) -> impl Fn(&str, &Args) -> bool + 'a {
+        let (name, hash) = (slice.function_name(), slice.fn_hash());
+        let of_it = |(s, _): &&(Slice, SlicePattern)| s.fn_hash() == hash && s.function_name() == name;
+        let whole: Vec<&SlicePattern> = self.changes.whole.iter().filter(of_it).map(|(_, p)| p).collect();
+        move |id: &str, args: &Args| self.written(id).is_none() && !whole.iter().any(|p| holds(p, args))
+    }
+
+    /// The cells it gives a value that belong to the slice of cells `slice`, whose pattern is `pattern`.
+    pub(crate) fn given_to<'a>(
+        &'a self,
+        slice: &Slice,
+        pattern: &'a SlicePattern,
+    ) -> impl Iterator<Item = &'a Changed> {
+        let name = slice.function_name();
+        let varied = self.varied.as_ref().filter(|c| {
+            c.cell.fn_hash == slice.fn_hash() && c.cell.function_name() == name && holds(pattern, &c.cell.args)
+        });
+        let column = self.changes.given.get(&(name, slice.fn_hash().to_string()));
+        let tried = self.varied.as_ref().map(|c| c.id.as_str());
+        let others = column.into_iter().flat_map(move |c| c.of(pattern)).filter(move |c| tried != Some(c.id.as_str()));
+        others.chain(varied).map(|c| &**c)
+    }
+}
+
+/// An override as it was given, its cells resolved.
+#[allow(clippy::large_enum_variant)]
+enum Read {
+    Value {
+        cell: Cell,
+        value: Scalar,
+        recorded: bool,
+    },
+    Slice {
+        /// As the answer names it.
+        named: Cell,
+        slice: Slice,
+        pattern: SlicePattern,
+        members: Option<Vec<(Cell, Scalar)>>,
+        add: Vec<(Cell, Scalar)>,
+        remove: Vec<Cell>,
+    },
+}
+
+/// The overrides of a scenario, checked.
+struct Built {
+    scope: Scope,
+    /// As the answer lists them.
+    list: Vec<ScenarioOverride>,
+    /// See [`ScenarioAnswer::new_cells`].
+    new_cells: Vec<Cell>,
+}
+
+fn refused(code: &str) -> EngineError {
+    EngineError::Override(code.to_string())
+}
+
+/// The first two of the overrides that cannot both hold (SPEC 5.9): a cell of two value overrides, whatever their values, or
+/// given two different values; then one given a value and removed, or left out of a `members` list it belongs to. `vary`, a solve's, counts as given a value, and it is the solve
+/// that says which. What is recorded does not matter to it.
+fn conflict(reads: &[Read], vary: Option<&Cell>) -> Option<OverrideConflict> {
+    let mut alone = HashSet::new();
+    for read in reads {
+        let Read::Value { cell, .. } = read else { continue };
+        if !alone.insert(cell.id()) {
+            let why = "is given a value twice, by two value overrides".to_string();
+            return Some(OverrideConflict { cell: cell.clone(), code: "E_CANON_ARG_DUPLICATE", why });
+        }
+    }
+    let mut given: HashMap<String, (&Cell, Option<&Scalar>)> = HashMap::new();
+    for (cell, value) in reads.iter().flat_map(Read::given) {
+        if let Some((_, Some(other))) = given.insert(cell.id(), (cell, Some(value))) {
+            if other != value {
+                let why = format!("is given two different values, {} and {}", other.lexical(), value.lexical());
+                return Some(OverrideConflict { cell: cell.clone(), code: "E_CANON_ARG_DUPLICATE", why });
+            }
+        }
+    }
+    if let Some(cell) = vary {
+        given.entry(cell.id()).or_insert((cell, None));
+    }
+    let both = |cell: &Cell, why: &str| {
+        Some(OverrideConflict {
+            cell: cell.clone(),
+            code: "E_SLICE_MEMBER",
+            why: format!("is given a value and {why}"),
+        })
+    };
+    for read in reads {
+        let Read::Slice { slice, pattern, members, remove, .. } = read else { continue };
+        if let Some(cell) = remove.iter().find(|c| given.contains_key(&c.id())) {
+            return both(cell, "is removed as well");
+        }
+        if let Some(members) = members {
+            let ids: HashSet<String> = members.iter().map(|(c, _)| c.id()).collect();
+            let name = slice.function_name();
+            let mut left: Vec<(&String, &Cell)> = given
+                .iter()
+                .filter(|(id, (c, _))| {
+                    c.fn_hash == slice.fn_hash()
+                        && c.function_name() == name
+                        && holds(pattern, &c.args)
+                        && !ids.contains(*id)
+                })
+                .map(|(id, (c, _))| (id, *c))
+                .collect();
+            left.sort_by_key(|(id, _)| *id);
+            if let Some((_, cell)) = left.first() {
+                return both(cell, "is not among the members given for a list it belongs to");
+            }
+        }
+    }
+    None
+}
+
+impl Read {
+    /// The cells it gives a value, as they were written.
+    fn given(&self) -> impl Iterator<Item = (&Cell, &Scalar)> {
+        let (one, many) = match self {
+            Read::Value { cell, value, .. } => (Some((cell, value)), None),
+            Read::Slice { members, add, .. } => (None, Some(members.iter().flatten().chain(add).map(|(c, v)| (c, v)))),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
     }
 }
 
@@ -292,13 +469,17 @@ impl Engine {
     /// (bisection within its interval; see [`Solve`]), and `cell`'s value is then that under the
     /// solved `vary`; the answer's `solved` says what was found.
     ///
-    /// The overridden cells answer their values; a slice override changes a stored slice's
-    /// members. A cell that does not depend on the overrides answers from the memo and the
-    /// store as [`get`](Engine::get) would; a dependent cell is evaluated in the request's scope.
+    /// The answer is the one the cell would have if the change were recorded: a cell given a value answers it and is in every
+    /// list it belongs to, one removed holds none and is in no list, whichever list the change was written under.
+    /// [`new_cells`](ScenarioAnswer::new_cells) names those given a value that are not recorded. Past versions
+    /// (`versions(c, ..)`) stay as recorded, but for the value of an overridden cell. A cell that does not depend on the
+    /// overrides answers from the memo and the store as [`get`](Engine::get) would; a dependent cell is evaluated in the
+    /// request's scope.
     /// Nothing is written: no receipt, computed version, memo entry or signature. The answer
     /// is labelled a scenario, not a fact.
     ///
-    /// Errors: [`EngineError::Override`] for overrides that are not valid (or more than 64),
+    /// Errors: [`EngineError::Override`] for overrides that are not valid (or more than 64) or contradict each other
+    /// ([`Engine::override_conflict`] says which cell),
     /// [`EngineError::NotCovered`] when the cell has no value (a fault in scope included),
     /// [`EngineError::Stopped`] when it stopped, and
     /// [`EngineError::WhatifNoSolution`] for a solve without a solution (its `target` stopped under a value tried
@@ -323,19 +504,19 @@ impl Engine {
         };
         let target = cell.resolve(&fn_hash).map_err(EngineError::Invalid)?;
         check_args(&target, &desc).map_err(EngineError::Invalid)?;
-        let (scope, list) = self.build_scope(overrides, &a)?;
+        let Built { scope, list, new_cells } = self.build_scope(overrides, solve.map(|s| &s.vary), &a)?;
         let scope = Arc::new(scope);
         // One budget for the whole request: a solve's iterations share its fuel.
         let budget = Budget::with_work(self.fuel, self.work_limit);
         let ty = desc.signature.returns.ty;
-        let (value, solved, lists_missed, evaluated) = match solve {
+        let (value, solved, evaluated) = match solve {
             None => {
-                let (value, lists_missed, evaluated) = self.scope_value(&target, &desc, &a, &now, &scope, &budget)?;
-                (value, None, lists_missed, evaluated)
+                let (value, evaluated) = self.scope_value(&target, &desc, &a, &now, &scope, &budget)?;
+                (value, None, evaluated)
             }
             Some(s) => self.solve(s, &target, &desc, &a, &now, &scope, &budget)?,
         };
-        Ok(ScenarioAnswer { cell: target, ty, value, asof: a, overrides: list, solved, lists_missed, evaluated })
+        Ok(ScenarioAnswer { cell: target, ty, value, asof: a, overrides: list, solved, new_cells, evaluated })
     }
 
     /// The values of several `cells` as of one `asof` (else now), under one set of `overrides`: the scenario of each, as
@@ -361,7 +542,7 @@ impl Engine {
         if overrides.len() > MAX_OVERRIDES {
             return Err(EngineError::Override("E_CANON_LIMIT".into()));
         }
-        let (scope, list) = self.build_scope(overrides, &a)?;
+        let Built { scope, list, new_cells } = self.build_scope(overrides, None, &a)?;
         let mut req = Req::scoped(self, &a, &now, Arc::new(scope), &Budget::with_work(self.fuel, self.work_limit));
         let mut ask = |cell: &CellRef| -> Result<ScenarioAnswer, EngineError> {
             if cell.asof.is_some() {
@@ -377,10 +558,9 @@ impl Engine {
             req.renew_budget();
             let value = scoped_value(&mut req, &target, &desc)?;
             let ty = desc.signature.returns.ty;
-            let lists_missed = req.lists_missed_by(&target.id());
-            let (asof, overrides) = (a.clone(), list.clone());
+            let (asof, overrides, new_cells) = (a.clone(), list.clone(), new_cells.clone());
             let evaluated = Kept::default();
-            Ok(ScenarioAnswer { cell: target, ty, value, asof, overrides, solved: None, lists_missed, evaluated })
+            Ok(ScenarioAnswer { cell: target, ty, value, asof, overrides, solved: None, new_cells, evaluated })
         };
         let mut answers: Vec<_> = cells.iter().map(&mut ask).collect();
         for (cell, answer) in cells.iter().zip(&mut answers) {
@@ -393,6 +573,44 @@ impl Engine {
             answer.evaluated = evaluated.clone();
         }
         Ok(answers)
+    }
+
+    /// The two of `overrides` that cannot both hold, if any (SPEC 5.9): a cell of two value overrides, one given two different values, or one given a value
+    /// and removed or left out of a `members` list it belongs to; the cell a `solve` varies counts as given a value. A
+    /// scenario with such overrides is refused with its code. Nothing recorded is read but what the names mean as of `asof`
+    /// (else now). An error is of an override that cannot be read. Provisional.
+    pub fn override_conflict(
+        &self,
+        overrides: &Overrides,
+        solve: Option<&Solve>,
+        asof: Option<&str>,
+    ) -> Result<Option<OverrideConflict>, EngineError> {
+        let asof = asof.map_or_else(|| self.clock.now(), str::to_string);
+        let reads = self.read_overrides(overrides, &asof)?;
+        let vary = solve.map(|s| self.resolve_cell(&s.vary, &asof)).transpose()?;
+        Ok(conflict(&reads, vary.as_ref().map(|(c, _)| c)))
+    }
+
+    /// The cells of the slice of cells `slice` of a stored function as a scenario leaves it as of `asof` (else now), of its
+    /// `recorded` ones: those without the ones `overrides` change, and the ones given a value that belong to it. For a caller
+    /// that lists cells itself. The errors are those of the overrides, as [`whatif`](Engine::whatif)'s. Provisional.
+    pub fn whatif_list(
+        &self,
+        slice: &Slice,
+        recorded: Vec<Cell>,
+        asof: Option<&str>,
+        overrides: &Overrides,
+    ) -> Result<Vec<Cell>, EngineError> {
+        let asof = asof.map_or_else(|| self.clock.now(), str::to_string);
+        let Some(Spec::Cells { pattern }) = spec_of(slice) else {
+            return Err(EngineError::Invalid(CoreError::new(ErrorCode::Slice, "$", "not a slice of cells")));
+        };
+        let scope = self.build_scope(overrides, None, &asof)?.scope;
+        let leaves = scope.leaves(slice);
+        let mut cells = recorded;
+        cells.retain(|c| leaves(&c.id(), &c.args));
+        cells.extend(scope.given_to(slice, &pattern).map(|c| c.cell.clone()));
+        Ok(cells)
     }
 
     /// The function `<ns>/<fn_name>` means as of `asof`: its hash and descriptor, or none when
@@ -421,176 +639,164 @@ impl Engine {
         Ok((cell, desc))
     }
 
-    /// Validates the overrides as of `asof` (SPEC 5.9) and makes the scope and the sorted list
-    /// the answer shows.
-    fn build_scope(&self, overrides: &Overrides, asof: &str) -> Result<(Scope, Vec<ScenarioOverride>), EngineError> {
-        let refused = |code: &str| EngineError::Override(code.to_string());
-        let mut scope = Scope::default();
-        let mut gone = HashMap::new();
-        let mut list = Vec::new();
+    /// The overrides resolved as of `asof`, each checked by itself (SPEC 5.9); what is recorded is not read.
+    fn read_overrides(&self, overrides: &Overrides, asof: &str) -> Result<Vec<Read>, EngineError> {
+        let mut reads = Vec::with_capacity(overrides.items.len());
+        let mut slices = HashSet::new();
         for o in &overrides.items {
-            match o {
+            let (slice, members, add, remove) = match o {
                 Override::Value { cell, value } => {
-                    let (c, desc) = self.resolve_cell(cell, asof)?;
+                    let (cell, desc) = self.resolve_cell(cell, asof)?;
                     if value.ty() != desc.signature.returns.ty {
                         return Err(refused("E_CANON_TYPE"));
                     }
-                    let id = c.id();
-                    if scope.values.contains_key(&id) {
-                        return Err(refused("E_CANON_ARG_DUPLICATE"));
-                    }
-                    scope.affected.insert(c.function_name());
-                    scope.values.insert(id, (c.clone(), value.clone()));
-                    list.push(ScenarioOverride::Value { cell: c, value: value.clone() });
+                    reads.push(Read::Value { cell, value: value.clone(), recorded: desc.lang == STORED });
+                    continue;
                 }
-                Override::Slice { slice, members, add, remove } => {
-                    if members.is_some() && (!add.is_empty() || !remove.is_empty()) {
-                        return Err(refused("E_SLICE_MEMBER"));
-                    }
-                    let Some((hash, desc)) = self.function_as_of(&slice.ns, &slice.fn_name, asof)? else {
-                        return Err(EngineError::NameUnresolved {
-                            fn_name: format!("{}/{}", slice.ns, slice.fn_name),
-                            asof: asof.into(),
-                        });
+                Override::Slice { slice, members, add, remove } => (slice, members, add, remove),
+            };
+            if members.is_some() && (!add.is_empty() || !remove.is_empty()) {
+                return Err(refused("E_SLICE_MEMBER"));
+            }
+            let fn_name = format!("{}/{}", slice.ns, slice.fn_name);
+            let Some((hash, desc)) = self.function_as_of(&slice.ns, &slice.fn_name, asof)? else {
+                return Err(EngineError::NameUnresolved { fn_name, asof: asof.into() });
+            };
+            // Only stored slices change by membership.
+            if desc.lang != STORED {
+                return Err(refused("E_SLICE_MEMBER"));
+            }
+            let pattern: SlicePattern = slice
+                .args
+                .iter()
+                .map(|(k, a)| {
+                    let p = match a {
+                        Arg::Value(v) => Pattern::Value(v.clone()),
+                        Arg::Slice => Pattern::Open,
                     };
-                    let fn_name = format!("{}/{}", slice.ns, slice.fn_name);
-                    // Only stored slices change by membership.
-                    if desc.lang != STORED {
+                    (k.clone(), p)
+                })
+                .collect();
+            let named = slice.resolve(&hash).map_err(EngineError::Invalid)?;
+            let slice = cells_slice(&fn_name, &hash, &desc, &pattern).map_err(EngineError::Invalid)?;
+            if !slices.insert(slice.id().to_string()) {
+                return Err(refused("E_CANON_ARG_DUPLICATE"));
+            }
+            // Each a cell of the slice (its function and arguments), once (else `twice`).
+            let member = |ids: &mut HashSet<String>, c: &CellRef, twice: &str| -> Result<Cell, EngineError> {
+                let cell = c.resolve(&hash).map_err(EngineError::Invalid)?;
+                if cell.function_name() != fn_name {
+                    return Err(refused("E_SLICE_MEMBER"));
+                }
+                if !holds(&pattern, &cell.args) {
+                    return Err(refused("E_SLICE_MEMBER"));
+                }
+                check_args(&cell, &desc).map_err(EngineError::Invalid)?;
+                if !ids.insert(cell.id()) {
+                    return Err(refused(twice));
+                }
+                Ok(cell)
+            };
+            let given = |list: &[(CellRef, Scalar)], twice: &str| -> Result<Vec<(Cell, Scalar)>, EngineError> {
+                let mut ids = HashSet::new();
+                let mut out = Vec::with_capacity(list.len());
+                for (c, v) in list {
+                    let cell = member(&mut ids, c, twice)?;
+                    if v.ty() != desc.signature.returns.ty {
+                        return Err(refused("E_CANON_TYPE"));
+                    }
+                    out.push((cell, v.clone()));
+                }
+                Ok(out)
+            };
+            let members = members.as_deref().map(|ms| given(ms, "E_SLICE_MEMBER")).transpose()?;
+            let add = given(add, "E_CANON_ARG_DUPLICATE")?;
+            let mut ids = HashSet::new();
+            let remove: Vec<Cell> =
+                remove.iter().map(|c| member(&mut ids, c, "E_CANON_ARG_DUPLICATE")).collect::<Result<_, _>>()?;
+            reads.push(Read::Slice { named, slice, pattern, members, add, remove });
+        }
+        Ok(reads)
+    }
+
+    /// Validates the overrides as of `asof` (SPEC 5.9), and reduces them to one table of the cells they change. `vary` is a
+    /// solve's.
+    fn build_scope(&self, overrides: &Overrides, vary: Option<&CellRef>, asof: &str) -> Result<Built, EngineError> {
+        let reads = self.read_overrides(overrides, asof)?;
+        let vary = vary.map(|c| self.resolve_cell(c, asof)).transpose()?;
+        if let Some(c) = conflict(&reads, vary.as_ref().map(|(c, _)| c)) {
+            return Err(refused(c.code));
+        }
+        let (mut changes, mut list, mut new_cells) = (Changes::default(), Vec::new(), Vec::new());
+        // Whether a cell of a recorded function has a value as of the asof.
+        let has_value = |id: &str| -> Result<bool, EngineError> {
+            let v = self.store.stored_asof(id, asof).map_err(|e| StoreError::new("stored_asof", e))?;
+            Ok(v.is_some_and(|v| !v.withdrawn))
+        };
+        for read in reads {
+            match read {
+                Read::Value { cell, value, recorded } => {
+                    let id = cell.id();
+                    let held = changes.cells.contains_key(&id);
+                    if recorded && !held && !has_value(&id)? {
+                        new_cells.push(cell.clone());
+                    }
+                    if !held {
+                        changes.put(id, cell.clone(), Some(value.clone()));
+                    }
+                    list.push(ScenarioOverride::Value { cell, value });
+                }
+                Read::Slice { named, slice, pattern, members, mut add, mut remove } => {
+                    let values =
+                        self.store.slice_values(&slice, asof).map_err(|e| StoreError::new("slice_values", e))?;
+                    let stored: HashSet<String> = values.into_iter().map(|v| v.version.cell_id).collect();
+                    // An added cell is not in the slice yet, a removed one is.
+                    if add.iter().any(|(c, _)| stored.contains(&c.id()))
+                        || remove.iter().any(|c| !stored.contains(&c.id()))
+                    {
                         return Err(refused("E_SLICE_MEMBER"));
                     }
-                    let pattern: SlicePattern = slice
-                        .args
-                        .iter()
-                        .map(|(k, a)| {
-                            let p = match a {
-                                Arg::Value(v) => Pattern::Value(v.clone()),
-                                Arg::Slice => Pattern::Open,
-                            };
-                            (k.clone(), p)
-                        })
-                        .collect();
-                    let s = cells_slice(&fn_name, &hash, &desc, &pattern).map_err(EngineError::Invalid)?;
-                    let sid = s.id().to_string();
-                    if scope.slices.contains_key(&sid) {
-                        return Err(refused("E_CANON_ARG_DUPLICATE"));
-                    }
-                    let slice_cell = slice.resolve(&hash).map_err(EngineError::Invalid)?;
-                    let mut adds: Vec<(Cell, Scalar)> = Vec::with_capacity(add.len());
-                    for (c, v) in add {
-                        let cell = c.resolve(&hash).map_err(EngineError::Invalid)?;
-                        check_args(&cell, &desc).map_err(EngineError::Invalid)?;
-                        if cell.function_name() != fn_name {
-                            return Err(refused("E_SLICE_MEMBER"));
-                        }
-                        adds.push((cell, v.clone()));
-                    }
-                    let mut removes: Vec<Cell> = Vec::with_capacity(remove.len());
-                    for c in remove {
-                        let cell = c.resolve(&hash).map_err(EngineError::Invalid)?;
-                        check_args(&cell, &desc).map_err(EngineError::Invalid)?;
-                        if cell.function_name() != fn_name {
-                            return Err(refused("E_SLICE_MEMBER"));
-                        }
-                        removes.push(cell);
-                    }
-                    // The whole member set: each a cell of the slice (its function and arguments),
-                    // once, with a value of the return type.
-                    let member_list = match members {
-                        None => None,
-                        Some(ms) => {
-                            let mut out: Vec<(Cell, Scalar)> = Vec::with_capacity(ms.len());
-                            let mut ids = HashSet::new();
-                            for (c, v) in ms {
-                                let cell = c.resolve(&hash).map_err(EngineError::Invalid)?;
-                                if cell.function_name() != fn_name
-                                    || !matches(&pattern, &cell)
-                                    || !ids.insert(cell.id())
-                                {
-                                    return Err(refused("E_SLICE_MEMBER"));
-                                }
-                                check_args(&cell, &desc).map_err(EngineError::Invalid)?;
-                                if v.ty() != desc.signature.returns.ty {
-                                    return Err(refused("E_CANON_TYPE"));
-                                }
-                                out.push((cell, v.clone()));
+                    for (cell, value) in members.iter().flatten().chain(&add) {
+                        let id = cell.id();
+                        if !changes.cells.contains_key(&id) {
+                            if !stored.contains(&id) {
+                                new_cells.push(cell.clone());
                             }
-                            Some(out)
-                        }
-                    };
-                    let mut add_ids = HashSet::new();
-                    for (c, _) in &adds {
-                        if !add_ids.insert(c.id()) {
-                            return Err(refused("E_CANON_ARG_DUPLICATE"));
+                            changes.put(id, cell.clone(), Some(value.clone()));
                         }
                     }
-                    let mut remove_ids = HashSet::new();
-                    for c in &removes {
-                        if !remove_ids.insert(c.id()) {
-                            return Err(refused("E_CANON_ARG_DUPLICATE"));
-                        }
+                    for cell in &remove {
+                        changes.put(cell.id(), cell.clone(), None);
                     }
-                    if adds.iter().any(|(c, _)| remove_ids.contains(&c.id())) {
-                        return Err(refused("E_SLICE_MEMBER"));
+                    if members.is_some() {
+                        changes.functions.insert(slice.function_name());
+                        changes.whole.push((slice, pattern));
                     }
-                    let mut stored: HashSet<String> = HashSet::new();
-                    let kept: Option<HashSet<String>> =
-                        member_list.as_ref().map(|ms| ms.iter().map(|(c, _)| c.id()).collect());
-                    for v in self.store.slice_values(&s, asof).map_err(|e| StoreError::new("slice_values", e))? {
-                        // The members that a whole new member set leaves out.
-                        if kept.as_ref().is_some_and(|ids| !ids.contains(&v.version.cell_id)) {
-                            gone.insert(v.version.cell_id.clone(), v.cell);
+                    add.sort_by_cached_key(|(c, _)| c.id());
+                    remove.sort_by_cached_key(Cell::id);
+                    list.push(match members {
+                        Some(mut members) => {
+                            members.sort_by_cached_key(|(c, _)| c.id());
+                            ScenarioOverride::Members { slice: named, members }
                         }
-                        stored.insert(v.version.cell_id);
-                    }
-                    for c in &removes {
-                        if !matches(&pattern, c) || !stored.contains(&c.id()) {
-                            return Err(refused("E_SLICE_MEMBER"));
-                        }
-                        gone.insert(c.id(), c.clone());
-                    }
-                    // A member answers its value read alone, as an added one does.
-                    for (c, v) in member_list.iter().flatten() {
-                        scope.values.insert(c.id(), (c.clone(), v.clone()));
-                    }
-                    for (c, v) in &adds {
-                        if !matches(&pattern, c) || stored.contains(&c.id()) {
-                            return Err(refused("E_SLICE_MEMBER"));
-                        }
-                        if v.ty() != desc.signature.returns.ty {
-                            return Err(refused("E_CANON_TYPE"));
-                        }
-                        // Read alone, an added member answers its value, as an overridden cell does.
-                        scope.values.insert(c.id(), (c.clone(), v.clone()));
-                    }
-                    scope.affected.insert(fn_name);
-                    let mut add_sorted = adds.clone();
-                    add_sorted.sort_by_key(|(c, _)| c.id());
-                    removes.sort_by_key(|c| c.id());
-                    match member_list {
-                        Some(mut ms) => {
-                            ms.sort_by_key(|(c, _)| c.id());
-                            scope.slices.insert(
-                                sid,
-                                SliceOverride { add: Vec::new(), remove: HashSet::new(), members: Some(ms.clone()) },
-                            );
-                            list.push(ScenarioOverride::Members { slice: slice_cell, members: ms });
-                        }
-                        None => {
-                            scope.slices.insert(sid, SliceOverride { add: adds, remove: remove_ids, members: None });
-                            list.push(ScenarioOverride::Slice { slice: slice_cell, add: add_sorted, remove: removes });
-                        }
-                    }
+                        None => ScenarioOverride::Slice { slice: named, add, remove },
+                    });
                 }
             }
         }
-        list.sort_by_key(|o| o.id());
-        scope.gone = Arc::new(gone);
-        Ok((scope, list))
+        if let Some((cell, desc)) = vary {
+            let id = cell.id();
+            if desc.lang == STORED && !changes.cells.contains_key(&id) && !has_value(&id)? {
+                new_cells.push(cell);
+            }
+        }
+        list.sort_by_cached_key(ScenarioOverride::id);
+        let scope = Scope { changes: Arc::new(changes), ..Scope::default() };
+        Ok(Built { scope, list, new_cells })
     }
 
     /// The value of `target` in `scope` as of `asof`: the override's value when it is
-    /// overridden, else what the scenario evaluation gives; with the lists it read that the scenario does not reach, and
-    /// what it found.
+    /// overridden, else what the scenario evaluation gives; with what it found.
     fn scope_value(
         &self,
         target: &Cell,
@@ -599,16 +805,14 @@ impl Engine {
         now: &str,
         scope: &Arc<Scope>,
         budget: &Budget,
-    ) -> Result<(Scalar, Vec<ListMissed>, Kept), EngineError> {
+    ) -> Result<(Scalar, Kept), EngineError> {
         let mut req = Req::scoped(self, asof, now, scope.clone(), budget);
         let value = scoped_value(&mut req, target, desc)?;
-        let lists_missed = req.lists_missed_by(&target.id());
-        Ok((value, lists_missed, Kept::of(req)))
+        Ok((value, Kept::of(req)))
     }
 
     /// The solve of [`Engine::whatif`] (E2): bisection of `target - equals` over `vary`. Out of
-    /// fuel, or no sign change, is `WhatifNoSolution`. The lists are those of the solve's `target` as well: the value
-    /// found rests on them.
+    /// fuel, or no sign change, is `WhatifNoSolution`.
     #[allow(clippy::too_many_arguments)]
     fn solve(
         &self,
@@ -630,7 +834,6 @@ impl Engine {
         {
             return Err(EngineError::Override("E_CANON_TYPE".into()));
         }
-        let lists_missed = RefCell::new(Vec::new());
         let result = (|| {
             let num = |x: &Scalar| -> f64 { x.lexical().parse().unwrap_or(f64::NAN) };
             let (eq, lo, hi) = (num(&s.equals), num(&s.lo), num(&s.hi));
@@ -647,11 +850,10 @@ impl Engine {
                 let (_, sc) = trial(x)?;
                 let found = self.scope_value(&solve_target, &solve_desc, asof, now, &sc, budget);
                 // A value under which the target stops is no solution (5.9).
-                let (v, lists, _) = found.map_err(|e| match e {
+                let (v, _) = found.map_err(|e| match e {
                     EngineError::Stopped(_) => EngineError::WhatifNoSolution,
                     e => e,
                 })?;
-                lists_missed.replace(lists);
                 Ok(num(&v) - eq)
             };
             let flo = f(lo)?;
@@ -689,9 +891,8 @@ impl Engine {
                 }
             };
             let (value, sc) = trial(x)?;
-            let (v, lists, evaluated) = self.scope_value(target, desc, asof, now, &sc, budget)?;
-            let lists = ListMissed::merged(lists_missed.take().into_iter().chain(lists));
-            Ok((v, Some((vary.clone(), value)), lists, evaluated))
+            let (v, evaluated) = self.scope_value(target, desc, asof, now, &sc, budget)?;
+            Ok((v, Some((vary.clone(), value)), evaluated))
         })();
         match result {
             Err(EngineError::BudgetExceeded { .. } | EngineError::WorkExceeded { .. }) => {
@@ -706,15 +907,6 @@ impl Engine {
 /// scenario changed): not a receipt's, but distinct for each cell and value.
 pub(crate) fn scoped_hash(id: &str, value: &Scalar) -> String {
     datumesh_core::sha256_hex(format!("scenario {id} {} {}", value.ty().as_str(), value.lexical()).as_bytes())
-}
-
-/// Whether `cell`'s arguments match `pattern` (a bound argument equal, an open one anything).
-fn matches(pattern: &SlicePattern, cell: &Cell) -> bool {
-    pattern.iter().all(|(k, p)| match (cell.args.get(k), p) {
-        (Some(Arg::Value(v)), Pattern::Value(pv)) => v == pv,
-        (Some(Arg::Value(_)), Pattern::Open) => true,
-        _ => false,
-    })
 }
 
 /// A finite number rounded to 15 significant digits, half-even (the rounding of the Rust float
@@ -756,11 +948,17 @@ fn decimal15(x: f64) -> Option<String> {
     (out.len() <= 128).then_some(out)
 }
 
-/// The value of `target` in the scope and as of the asof of `req`: the override's when it is overridden, else what the
-/// scenario evaluation gives.
+/// The value of `target` in the scope and as of the asof of `req`: what the scenario says it holds when it changes the
+/// cell, else what the scenario evaluation gives.
 fn scoped_value(req: &mut Req<'_>, target: &Cell, desc: &Arc<FunctionDescriptor>) -> Result<Scalar, EngineError> {
-    if let Some((_, v)) = req.overridden(&target.id()) {
-        return Ok(v);
+    let id = target.id();
+    if let Some(scope) = req.scenario() {
+        if let Some(value) = scope.value_of(&id) {
+            return Ok(value.clone());
+        }
+        if scope.empties(&id, target) {
+            return Err(EngineError::NotCovered { fault: None });
+        }
     }
     match req.scope_run(target.clone(), desc.clone())? {
         Done::Value(a) => Ok(a.value.clone()),

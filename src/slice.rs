@@ -140,9 +140,9 @@ pub(crate) fn cells_slice(
     ]))
 }
 
-/// Whether the arguments of `cell` are those of `pattern`: a bound one equal, a ranged one within, any value for an open one.
-pub(crate) fn holds(pattern: &SlicePattern, cell: &Cell) -> bool {
-    pattern.iter().all(|(k, p)| match (cell.args.get(k).and_then(Arg::scalar), p) {
+/// Whether the arguments `args` of a cell are those of `pattern`: a bound one equal, a ranged one within, any value for an open one.
+pub(crate) fn holds(pattern: &SlicePattern, args: &Args) -> bool {
+    pattern.iter().all(|(k, p)| match (args.get(k).and_then(Arg::scalar), p) {
         (Some(v), Pattern::Value(bound)) => v == bound,
         (Some(_), Pattern::Open) => true,
         (Some(v), Pattern::Range { lo, hi }) => {

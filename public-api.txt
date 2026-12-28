@@ -224,6 +224,7 @@ pub fn datumesh_engine::Engine::manifest_asof(&self, &str, &str) -> core::result
 pub fn datumesh_engine::Engine::manifest_asof_until(&self, &str, &str, std::time::Instant) -> core::result::Result<core::option::Option<alloc::vec::Vec<u8>>, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::memo_known_through(&self, i64)
 pub fn datumesh_engine::Engine::memo_stats(&self) -> datumesh_engine::MemoStats
+pub fn datumesh_engine::Engine::override_conflict(&self, &datumesh_engine::Overrides, core::option::Option<&datumesh_engine::Solve>, core::option::Option<&str>) -> core::result::Result<core::option::Option<datumesh_engine::OverrideConflict>, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::resolve(&self, &datumesh_core::model::CellRef, core::option::Option<&str>) -> core::result::Result<core::option::Option<datumesh_core::model::Cell>, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::resolver_for(&self, &str) -> datumesh_engine::ReceiptResolver<'_>
 pub fn datumesh_engine::Engine::set_accepted_licences(&self, alloc::collections::btree::set::BTreeSet<alloc::string::String>)
@@ -236,6 +237,7 @@ pub fn datumesh_engine::Engine::recheck(&self, &[datumesh_core::model::Cell], co
 pub fn datumesh_engine::Engine::rechecker(&self, core::option::Option<&str>) -> core::result::Result<datumesh_engine::Rechecker<'_>, datumesh_engine::EngineError>
 impl datumesh_engine::Engine
 pub fn datumesh_engine::Engine::whatif(&self, &datumesh_core::model::CellRef, core::option::Option<&str>, &datumesh_engine::Overrides, core::option::Option<&datumesh_engine::Solve>) -> core::result::Result<datumesh_engine::ScenarioAnswer, datumesh_engine::EngineError>
+pub fn datumesh_engine::Engine::whatif_list(&self, &datumesh_core::slice::Slice, alloc::vec::Vec<datumesh_core::model::Cell>, core::option::Option<&str>, &datumesh_engine::Overrides) -> core::result::Result<alloc::vec::Vec<datumesh_core::model::Cell>, datumesh_engine::EngineError>
 pub fn datumesh_engine::Engine::whatif_many(&self, &[datumesh_core::model::CellRef], core::option::Option<&str>, &datumesh_engine::Overrides) -> core::result::Result<alloc::vec::Vec<core::result::Result<datumesh_engine::ScenarioAnswer, datumesh_engine::EngineError>>, datumesh_engine::EngineError>
 impl core::fmt::Debug for datumesh_engine::Engine
 pub fn datumesh_engine::Engine::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -291,17 +293,6 @@ pub fn datumesh_engine::Input::eq(&self, &Self) -> bool
 impl core::fmt::Debug for datumesh_engine::Input
 pub fn datumesh_engine::Input::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for datumesh_engine::Input
-#[non_exhaustive] pub struct datumesh_engine::ListMissed
-pub datumesh_engine::ListMissed::list: datumesh_core::slice::Slice
-pub datumesh_engine::ListMissed::not_added: alloc::vec::Vec<datumesh_core::model::Cell>
-pub datumesh_engine::ListMissed::not_removed: alloc::vec::Vec<datumesh_core::model::Cell>
-impl core::clone::Clone for datumesh_engine::ListMissed
-pub fn datumesh_engine::ListMissed::clone(&self) -> Self
-impl core::cmp::PartialEq for datumesh_engine::ListMissed
-pub fn datumesh_engine::ListMissed::eq(&self, &Self) -> bool
-impl core::fmt::Debug for datumesh_engine::ListMissed
-pub fn datumesh_engine::ListMissed::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::StructuralPartialEq for datumesh_engine::ListMissed
 #[non_exhaustive] pub struct datumesh_engine::Member
 pub datumesh_engine::Member::args: datumesh_core::model::Args
 pub datumesh_engine::Member::input: datumesh_engine::Input
@@ -335,6 +326,18 @@ impl core::fmt::Debug for datumesh_engine::MemoStats
 pub fn datumesh_engine::MemoStats::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for datumesh_engine::MemoStats
 impl core::marker::StructuralPartialEq for datumesh_engine::MemoStats
+#[non_exhaustive] pub struct datumesh_engine::OverrideConflict
+pub datumesh_engine::OverrideConflict::cell: datumesh_core::model::Cell
+pub datumesh_engine::OverrideConflict::code: &'static str
+impl core::clone::Clone for datumesh_engine::OverrideConflict
+pub fn datumesh_engine::OverrideConflict::clone(&self) -> Self
+impl core::cmp::PartialEq for datumesh_engine::OverrideConflict
+pub fn datumesh_engine::OverrideConflict::eq(&self, &Self) -> bool
+impl core::fmt::Debug for datumesh_engine::OverrideConflict
+pub fn datumesh_engine::OverrideConflict::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for datumesh_engine::OverrideConflict
+pub fn datumesh_engine::OverrideConflict::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for datumesh_engine::OverrideConflict
 pub struct datumesh_engine::Overrides
 impl datumesh_engine::Overrides
 pub fn datumesh_engine::Overrides::is_empty(&self) -> bool
@@ -387,7 +390,7 @@ pub fn datumesh_engine::Rechecker<'_>::check(&mut self, &datumesh_core::model::C
 #[non_exhaustive] pub struct datumesh_engine::ScenarioAnswer
 pub datumesh_engine::ScenarioAnswer::asof: alloc::string::String
 pub datumesh_engine::ScenarioAnswer::cell: datumesh_core::model::Cell
-pub datumesh_engine::ScenarioAnswer::lists_missed: alloc::vec::Vec<datumesh_engine::ListMissed>
+pub datumesh_engine::ScenarioAnswer::new_cells: alloc::vec::Vec<datumesh_core::model::Cell>
 pub datumesh_engine::ScenarioAnswer::overrides: alloc::vec::Vec<datumesh_engine::ScenarioOverride>
 pub datumesh_engine::ScenarioAnswer::solved: core::option::Option<(datumesh_core::model::Cell, datumesh_core::model::Scalar)>
 pub datumesh_engine::ScenarioAnswer::ty: datumesh_core::model::Type

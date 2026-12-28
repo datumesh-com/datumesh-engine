@@ -329,10 +329,11 @@ pub enum EngineError {
     /// Added to the brief's list.
     Sign(datumesh_core::Error),
     /// A scenario's overrides are not valid (SPEC 5.9, Build 2 E1): the code is `E_CANON_TYPE`
-    /// (a value of another type than the cell's), `E_CANON_ARG_DUPLICATE` (a cell or slice
-    /// overridden twice), `E_SLICE_MEMBER` (a removed cell that is not in the slice, a cell
-    /// both added and removed, an added cell outside the slice or already in it) or
-    /// `E_CANON_LIMIT` (more than 64 overrides). Since 0.5.0.
+    /// (a value of another type than the cell's), `E_CANON_ARG_DUPLICATE` (two value overrides of one cell, two
+    /// different values for one cell, or a slice overridden twice), `E_SLICE_MEMBER` (a removed cell that is not in the slice, an added cell outside the slice or
+    /// already in it, a cell given a value and removed as well, or left out of a `members` list it belongs to) or
+    /// `E_CANON_LIMIT` (more than 64 overrides). Since 0.5.0. Of overrides that contradict each other,
+    /// [`Engine::override_conflict`](crate::Engine::override_conflict) says which cell and how.
     Override(String),
     /// A scenario's cell has no value, or a fault in its scope (`not_covered`): the fault if
     /// any, as [`Answer::NotCovered`](crate::Answer::NotCovered). Since 0.5.0. A stop is not one of these faults:

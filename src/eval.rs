@@ -2298,12 +2298,7 @@ impl<'e> Req<'e> {
                 self.slice_reads.insert(s.entry.clone(), s.clone());
             }
         }
-        // A read as of a named time writes no check: the check would say that every version stored by now was seen, and those
-        // after that time were not. The first current read that finds the version still right writes it.
-        let check = match self.current {
-            true => Self::check_for(f, facts.lin.as_ref(), &facts.names, &licences, how.dependent, false),
-            false => None,
-        };
+        let check = Self::check_for(f, facts.lin.as_ref(), &facts.names, &licences, how.dependent, false);
         self.fresh.push(Fresh {
             cell_id: f.id.clone(),
             tx: tx.clone(),

@@ -242,6 +242,15 @@ pub(crate) struct SliceOverride {
 }
 
 impl Scope {
+    /// Whether the scenario may change the members of a slice of cells: an override names it, or gives a value to a cell of its
+    /// function or takes one out of a list. Always, when everything is worked out anew.
+    pub(crate) fn touches(&self, cells: &Slice) -> bool {
+        self.recalculated
+            || self.slices.contains_key(cells.id())
+            || self.values.values().any(|(c, _)| c.fn_hash == cells.fn_hash())
+            || self.gone.values().any(|c| c.fn_hash == cells.fn_hash())
+    }
+
     /// This scope with `cell` overridden to `value` as well (the solver's trial values).
     pub(crate) fn with_value(&self, cell: Cell, value: Scalar) -> Scope {
         let mut s = self.clone();

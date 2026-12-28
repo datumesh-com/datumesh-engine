@@ -19,12 +19,14 @@ use datumesh_core::{
     FunctionDescriptor, KeyDocument, LicenceReason, Manifest, Receipt, ReceiptBuilder, Scalar, Slice, Withdrawal,
 };
 
+use datumesh_store::{KeySet, KeyedRead};
+
 use crate::acceptance::{decide, is_open, overridable, Rule, Verdict};
 use crate::cache::Parsed;
 use crate::check::{check_args, valid_args};
 use crate::engine::{Engine, ManifestPolicy, STORED};
 use crate::error::{EngineError, EvalError, Stopped, StoreError};
-use crate::memo::Entry;
+use crate::memo::{Entry, Watch};
 use crate::runtime::{Budget, FnBinding, Input, Inputs, Member, Pattern, ReceiptTerms, SlicePattern};
 use crate::sign::receipt_json;
 use crate::size::{args as args_bytes, text};
@@ -154,10 +156,10 @@ fn input_deps(inputs: &[Use]) -> impl Iterator<Item = &String> {
     })
 }
 
-/// The slices over stored functions (and version slices) read.
-fn input_patterns(inputs: &[Use]) -> impl Iterator<Item = &Arc<Slice>> {
+/// The slices over stored functions (and version slices) read, each with the keys it was read at.
+fn input_patterns(inputs: &[Use]) -> impl Iterator<Item = &Arc<Watch>> {
     inputs.iter().filter_map(|u| match u {
-        Use::Slice(s) if !s.computed => Some(&s.slice),
+        Use::Slice(s) if !s.computed => Some(&s.watch),
         _ => None,
     })
 }
@@ -169,7 +171,7 @@ impl Ans {
     }
 
     /// See [`input_patterns`].
-    pub(crate) fn patterns(&self) -> impl Iterator<Item = &Arc<Slice>> {
+    pub(crate) fn patterns(&self) -> impl Iterator<Item = &Arc<Watch>> {
         input_patterns(&self.inputs)
     }
 }
@@ -213,7 +215,7 @@ impl FaultAns {
     }
 
     /// The slices over stored functions it read (see [`Ans::patterns`]).
-    pub(crate) fn patterns(&self) -> impl Iterator<Item = &Arc<Slice>> {
+    pub(crate) fn patterns(&self) -> impl Iterator<Item = &Arc<Watch>> {
         input_patterns(&self.inputs)
     }
 }
@@ -221,8 +223,12 @@ impl FaultAns {
 /// A slice read as of an asof: its entry and manifest, and its members.
 #[derive(Debug)]
 pub(crate) struct SliceRead {
-    /// What the read is kept and found by: the slice id, and for given cells a hash of them ([`Given::key`]).
+    /// What the read is kept and found by: the slice id, and for given cells or keys a hash of them ([`Given::key`]).
     pub(crate) key: String,
+    /// By what a new version finds its readers in the memo, with the keys a slice of a stored function was read at
+    /// (`Inputs::read_slice_at_keys`). The entry of such a read is that of the whole slice when its members are all there
+    /// are, so whatever finds or judges a read by its entry asks for the keys too ([`SliceRead::keys`]).
+    pub(crate) watch: Arc<Watch>,
     /// Over a computed function, at cells its runtime gave (`Inputs::read_slice_at`), not those of its extent.
     pub(crate) given: bool,
     pub(crate) entry: String,
@@ -237,7 +243,8 @@ pub(crate) struct SliceRead {
     /// The members' distinct licences, in the order met: found once, from the members' receipts
     /// ([`Req::slice_licences`]), or the stored row's (G3) when the read is from it (its members are not read).
     licences: OnceLock<Vec<String>>,
-    /// The withdrawal that left a member out, as (tx, asof) (SPEC 8.2), when there is one.
+    /// The latest tx and the latest asof of what left the slice without a member (SPEC 8.2), when there is such: the
+    /// withdrawals, and for a value slice the departures.
     withdrawn: Option<(String, String)>,
     /// What a kept list over a computed function stands by; none when it is not kept.
     pub(crate) stands: Option<Stands>,
@@ -288,19 +295,33 @@ impl SliceRead {
         self.stands.as_ref().map_or(self.seen_seq, |s| s.born)
     }
 
-    /// The cells it was read at, when they were given: every one is a member.
+    /// The keys a slice of a stored function was read at; none when it was read whole.
+    fn keys(&self) -> Option<&Arc<KeySet>> {
+        self.watch.keys.as_ref()
+    }
+
+    /// The cells it was read at, when they were given: every one is a member. Or the keys.
     fn given_cells(&self) -> Option<Given> {
-        self.given
-            .then(|| Given { cells: self.member_ans.iter().map(|a| a.cell.clone()).collect(), key: self.key.clone() })
+        if let Some(keys) = self.keys() {
+            return Some(Given { cells: Vec::new(), keys: Some(keys.clone()), key: self.key.clone() });
+        }
+        let cells = || self.member_ans.iter().map(|a| a.cell.clone()).collect();
+        self.given.then(|| Given { cells: cells(), keys: None, key: self.key.clone() })
     }
 
     /// An estimate of the bytes it takes, its members' answers left out (a slice over a computed function shares them).
     pub(crate) fn own_bytes(&self) -> usize {
         // A hash in the manifest object: the string and its text.
         const HASH: usize = 104;
+        // A key in the set of keys: its list, and its part of the set's nodes.
+        const KEY: usize = 48;
         std::mem::size_of::<SliceRead>()
             + text(self.entry.len())
-            + text(self.key.len())
+            + text(self.key.len()) * 2
+            + self.keys().map_or(0, |k| {
+                let key = |k: &[Scalar]| k.iter().map(|v| 32 + text(v.lexical().len())).sum::<usize>() + KEY;
+                k.keys().map(key).sum::<usize>()
+            })
             + text(self.fn_name.len())
             + self.manifest.len()
             + self.slice.canonical().len() * 3
@@ -517,7 +538,7 @@ pub(crate) struct Req<'e> {
     waiting_given: HashMap<String, Given>,
     /// The cells that could not be proved without evaluating them (see [`Frame::prove`]), by asof and cell id.
     unproved: HashMap<String, HashSet<String>>,
-    /// The slices the request read fresh, by entry: their manifests and member-set rows are
+    /// The slices the request read fresh, by entry (and keys: [`Req::note_slice`]): their manifests and member-set rows are
     /// written by [`Req::flush`] under the engine's manifest policy.
     slice_reads: BTreeMap<String, Arc<SliceRead>>,
     /// How many new receipts [`Req::flush`] stored.
@@ -587,6 +608,9 @@ enum SliceOutcome {
     Absent(String, BTreeSet<usize>),
     /// A member over a computed function stopped, the first in key order; with those lists.
     Stopped(Arc<FaultAns>, BTreeSet<usize>),
+    /// A key of a stored function's slice read at keys has no member; with the latest tx and asof of the withdrawals at the
+    /// keys, which count for the time of whatever is put in its place (SPEC 8.2), and those lists.
+    NoMember(Option<(String, String)>, BTreeSet<usize>),
 }
 
 /// What [`Req::kept_slice`] found.
@@ -671,6 +695,8 @@ struct How {
     /// A further asof candidate: where a fault a read returned holds from, and the latest
     /// time `asof_compare` found at or before the asof.
     known: Option<String>,
+    /// The latest tx of the withdrawals that a failed read met ([`SliceOutcome::NoMember`]).
+    tx: Option<String>,
     /// The faulted cells read, whose faults the runtime caught: the value rests on what they rest on.
     caught: Vec<Arc<FaultAns>>,
     /// Whether what the value rests on is known: not when a slice read had a member without a value.
@@ -1947,7 +1973,7 @@ impl<'e> Req<'e> {
         let asof = f.asof.clone();
         while let Some(h) = cand.receipt.inputs().get(*idx) {
             let check = if h.starts_with("slice:") {
-                self.check_entry(h, &asof)?
+                self.check_entry(h, cand.receipt.hash(), &asof)?
             } else {
                 self.check_input(h, &asof, cand.receipt.asof())?
             };
@@ -2072,11 +2098,11 @@ impl<'e> Req<'e> {
         }
     }
 
-    /// Whether the slice entry `entry` of a version (its manifest from the store) has the
+    /// Whether the slice entry `entry` of the version `reader`, a receipt (its manifest from the store), has the
     /// same members, or members with the same values, as of `asof`.
-    fn check_entry(&mut self, entry: &str, asof: &str) -> Result<Check, EngineError> {
+    fn check_entry(&mut self, entry: &str, reader: &str, asof: &str) -> Result<Check, EngineError> {
         if self.scope.is_some() {
-            return self.prove_entry(entry, asof);
+            return self.prove_entry(entry, reader, asof);
         }
         let key = (asof.to_string(), entry.to_string());
         if let Some((read, name, hash)) = self.proved.get(&key).cloned() {
@@ -2084,15 +2110,18 @@ impl<'e> Req<'e> {
             self.budget.work(1 + read.members.len() as u64).map_err(|e| engine_error(e, entry))?;
             return Ok(Check::Same(Rd::Slice(read), name, hash));
         }
-        let check = self.prove_entry(entry, asof)?;
+        let check = self.prove_entry(entry, reader, asof)?;
+        // What was proved of the whole slice holds for every reader of the entry; at keys, for this one alone.
         if let Check::Same(Rd::Slice(read), name, hash) = &check {
-            self.proved.insert(key, (read.clone(), name.clone(), hash.clone()));
+            if read.keys().is_none() {
+                self.proved.insert(key, (read.clone(), name.clone(), hash.clone()));
+            }
         }
         Ok(check)
     }
 
     /// [`Req::check_entry`], for the first reader that asks.
-    fn prove_entry(&mut self, entry: &str, asof: &str) -> Result<Check, EngineError> {
+    fn prove_entry(&mut self, entry: &str, reader: &str, asof: &str) -> Result<Check, EngineError> {
         // A scenario never reuses a row.
         let row = if self.scope.is_some() { None } else { self.member_set(entry)? };
         if let Some(row) = &row {
@@ -2119,7 +2148,7 @@ impl<'e> Req<'e> {
         let slice = Arc::new(m.slice().clone());
         let given = match self.waiting_given.remove(entry) {
             Some(given) => Some(given),
-            None => match self.given_members(entry, &m, row.as_ref())? {
+            None => match self.given_members(entry, reader, &m, row.as_ref())? {
                 Ok(given) => given,
                 Err(()) => return Ok(Check::Differs),
             },
@@ -2154,17 +2183,23 @@ impl<'e> Req<'e> {
     }
 
     /// The cells to look at again for the manifest `m` of a slice over a computed function: `None` when they are its
-    /// extent's (as many as it has members, and its `row` does not say they were given; a stored function's too), else
-    /// those of its members, which the runtime gave. An error: a member's receipt is not held.
+    /// extent's (as many as it has members, and its `row` does not say they were given), else
+    /// those of its members, which the runtime gave. Of a stored function: the keys at which `reader` read it, when the store
+    /// says that it did ([`Req::read_at_keys`]). An error: a member's receipt is not held.
     #[allow(clippy::type_complexity)]
     fn given_members(
         &mut self,
         entry: &str,
+        reader: &str,
         m: &Manifest,
         row: Option<&datumesh_store::MemberSet>,
     ) -> Result<Result<Option<Given>, ()>, EngineError> {
         let slice = m.slice();
         let Some(desc) = self.eng.descriptor_of(slice.fn_hash())? else { return Ok(Ok(None)) };
+        if desc.lang == STORED {
+            // A row is written by a read of the whole slice only, so with one the entry is taken for that.
+            return if row.is_some() { Ok(Ok(None)) } else { self.read_at_keys(entry, reader, m, &desc) };
+        }
         let Some(Spec::Cells { pattern }) = spec_of(slice).filter(|_| desc.lang != STORED) else { return Ok(Ok(None)) };
         let extent = extent_cells(&slice.function_name(), slice.fn_hash(), &desc, &pattern);
         if extent.is_ok_and(|cells| cells.len() == m.members().len()) {
@@ -2185,12 +2220,42 @@ impl<'e> Req<'e> {
         Ok(Given::new(slice, &desc, &pattern, &cells).map(Some).map_err(|_| ()))
     }
 
+    /// The keys at which the receipt `reader` read the slice entry `entry` of a stored function (its manifest `m`): the store
+    /// has the arguments, and every key is a member's. `None` when it does not say so: the entry then counts as the whole
+    /// slice, which finds a difference where there is none, never the reverse. An error: as in [`Req::given_members`].
+    #[allow(clippy::type_complexity)]
+    fn read_at_keys(
+        &mut self,
+        entry: &str,
+        reader: &str,
+        m: &Manifest,
+        desc: &FunctionDescriptor,
+    ) -> Result<Result<Option<Given>, ()>, EngineError> {
+        let Some(Spec::Cells { pattern }) = spec_of(m.slice()) else { return Ok(Ok(None)) };
+        let names = match self.eng.store.keyed_read(reader, entry) {
+            Ok(Some(names)) => names,
+            Ok(None) | Err(datumesh_store::Error::Unsupported(_)) => return Ok(Ok(None)),
+            Err(e) => return Err(StoreError::new("keyed_read", e).into()),
+        };
+        let mut keys = Vec::with_capacity(m.members().len());
+        for h in m.members() {
+            let Some(p) = self.receipt(h)? else { return Ok(Err(())) };
+            let args = &p.receipt.cell().args;
+            let key: Option<Vec<Scalar>> = names.iter().map(|n| args.get(n).and_then(Arg::scalar).cloned()).collect();
+            let Some(key) = key else { return Ok(Ok(None)) };
+            keys.push(key);
+        }
+        let Ok(keys) = KeySet::new(names, keys) else { return Ok(Ok(None)) };
+        Ok(Given::at_keys(m.slice(), desc, &pattern, keys).map(Some).map_err(|_| ()))
+    }
+
     /// G3, "inserted since" (decided 26 Nov): a stored-function slice's row stands for a read as of
     /// `asof` when the asof is the row's own or later, no version of the slice was inserted since
     /// the row's `seen_seq` (`fn_seq` at or below it, else `slice_seq` still equal to it), and the row
     /// is not marked 0 (a change was recorded after its asof when it was read). The shell carries
     /// the row's licences and reads no member; it is never memoised nor written. `None`: the caller
-    /// reads the members.
+    /// reads the members. The seq of a value slice is that of every cell that ever had the value, so it moves when a row comes
+    /// in, leaves or is recorded late. A row is of the whole slice: it stands for a reader at keys too.
     fn reuse_entry(
         &mut self,
         entry: &str,
@@ -2220,8 +2285,10 @@ impl<'e> Req<'e> {
         }
         self.budget.work(1).map_err(fail)?;
         let fn_hash = slice.fn_hash().to_string();
+        let watch = Watch { key: slice.id().to_string(), slice: slice.clone(), keys: None };
         let shell = SliceRead {
             key: slice.id().to_string(),
+            watch: Arc::new(watch),
             given: false,
             entry: entry.to_string(),
             manifest: Arc::new(Vec::new()),
@@ -2283,7 +2350,9 @@ impl<'e> Req<'e> {
                 return Ok(if differs { Check::Differs } else { Check::Prove(list) });
             }
             SliceOutcome::Pending(list) => return Ok(Check::Pending(list)),
-            SliceOutcome::Absent(..) | SliceOutcome::Stopped(..) => return Ok(Check::Differs),
+            SliceOutcome::Absent(..) | SliceOutcome::Stopped(..) | SliceOutcome::NoMember(..) => {
+                return Ok(Check::Differs)
+            }
         };
         self.budget.work(1 + now.members.len() as u64).map_err(fail)?;
         let same = match old {
@@ -2296,7 +2365,8 @@ impl<'e> Req<'e> {
 
     /// The slice `slice` of function `fn_name` (descriptor `desc`) as of `asof`: for a
     /// stored function its members from the store; for a computed one the cells of its
-    /// extent, or the cells `given`, each answered (pending when one is not yet); a version slice's versions.
+    /// extent, or the cells `given`, each answered (pending when one is not yet); a version slice's versions. Of a stored
+    /// function, `given` has the keys to read it at, and such a read is not kept as a list.
     /// `whole`: a read, for which a member without a value does not end the slice when its function can stop.
     #[allow(clippy::too_many_arguments)]
     fn slice_at(
@@ -2317,11 +2387,21 @@ impl<'e> Req<'e> {
         }
         let fn_hash = slice.fn_hash().to_string();
         let computed = desc.lang != STORED;
+        let keys: Option<Arc<KeySet>> = given.and_then(|g| g.keys.clone());
+        if let (true, Some(scope)) = (keys.is_some() || slice.value_part().is_some(), self.scope.clone()) {
+            // A scenario changes the slice of cells, whose id its overrides name: the rows with a value, or at keys, are taken
+            // from it as the scenario leaves it. Worked out anew, a value slice comes so from the versions, not from what
+            // the store keeps by value.
+            let cells = slice.value_part().map_or(&*slice, |(cells, _)| cells).clone();
+            if !computed && scope.touches(&cells) {
+                return self.taken_from_whole(fn_name, slice, Arc::new(cells), desc, spec, keys, id, asof);
+            }
+        }
         let mut members = Vec::new();
         let mut member_ans = Vec::new();
         let (lo, hi, memo);
         let mut seen_seq = 0i64;
-        // The withdrawal that left a member out, as (tx, asof) (SPEC 8.2), when there is one.
+        // What left the slice without a member, as (tx, asof) (SPEC 8.2), when there is such.
         let mut withdrawn_at: Option<(String, String)> = None;
         // The read is kept for later requests, unless the lists were cleared since (the count of clears).
         let mut keep: Option<u64> = None;
@@ -2429,7 +2509,7 @@ impl<'e> Req<'e> {
                     "versions() of a computed function: versions are of stored cells",
                 )))
             }
-            (Spec::Cells { .. } | Spec::Versions { .. }, false) => {
+            (Spec::Cells { .. } | Spec::Versions { .. } | Spec::Valued { .. }, false) => {
                 // Values, hashes, tx and asof from the store's columns and its typed-argument
                 // index (store 0.3.2): no receipt bytes; the receipts are not needed to read a
                 // slice, only to sign what is read.
@@ -2440,7 +2520,9 @@ impl<'e> Req<'e> {
                     self.horizon().map_err(eng_eval)?;
                 }
                 let looked = match &spec {
-                    Spec::Cells { .. } if self.eng.memo.keeps_lists() && !self.apart => {
+                    Spec::Cells { .. } | Spec::Valued { .. }
+                        if keys.is_none() && self.eng.memo.keeps_lists() && !self.apart =>
+                    {
                         Some(self.kept_slice(&slice, asof)?)
                     }
                     _ => None,
@@ -2463,12 +2545,22 @@ impl<'e> Req<'e> {
                     }
                     None => {
                         // The slice's seq is read before its members (G3): a change after it is one the
-                        // row does not hold, and the reuse check sees it as an insertion since.
+                        // row does not hold, and the reuse check sees it as an insertion since. Read at keys it is never
+                        // reused by its seq.
                         seen_seq = match seq {
                             Some(seq) => seq,
+                            None if keys.is_some() => 0,
                             None => self.eng.store.slice_seq(&slice).map_err(store_err("slice_seq"))?,
                         };
-                        let found = self.eng.store.slice_values(&slice, asof).map_err(store_err("slice_values"))?;
+                        let looked_at = self.value_candidates(&slice)?;
+                        let store = &self.eng.store;
+                        let found = match &keys {
+                            Some(k) => store.slice_values_at(&slice, k, asof).map_err(store_err("slice_values_at"))?,
+                            None => store.slice_values(&slice, asof).map_err(store_err("slice_values"))?,
+                        };
+                        // The rows that once had the value and are looked at for it: this engine's work, not the
+                        // figure's fuel (SPEC 15.12); those found are charged by the reader.
+                        self.budget.work(looked_at.saturating_sub(found.len() as u64))?;
                         for v in found {
                             // The member's answer is not before the time the store recorded it (G9): a
                             // backfill signed earlier is an answer from its recording on.
@@ -2484,13 +2576,18 @@ impl<'e> Req<'e> {
                                 scoped: false,
                             });
                         }
-                        // SPEC 8.2: a withdrawal that left a member out counts for the reader's time.
-                        withdrawn_at = self
-                            .eng
-                            .store
-                            .slice_withdrawn_latest(&slice, asof)
-                            .map_err(store_err("slice_withdrawn_latest"))?;
-                        self.eng.store.slice_changed_after(&slice, asof).map_err(store_err("slice_changed_after"))?
+                        // SPEC 8.2: a withdrawal that left a member out counts for the reader's time, and so does every
+                        // departure from a value.
+                        withdrawn_at = self.left_out(&slice, keys.as_deref(), asof)?;
+                        let store = &self.eng.store;
+                        match &keys {
+                            Some(k) => store
+                                .slice_changed_after_at(&slice, k, asof)
+                                .map_err(store_err("slice_changed_after_at"))?,
+                            None => {
+                                store.slice_changed_after(&slice, asof).map_err(store_err("slice_changed_after"))?
+                            }
+                        }
                     }
                 };
                 // Holding past the asof: when no version of a matching cell answers later, else
@@ -2502,10 +2599,12 @@ impl<'e> Req<'e> {
                 }
                 hi = if self.eng.memo.enabled() && changed { Some(just_after(asof)) } else { None };
                 match self.scope.clone() {
+                    // Nothing of its column is changed by the scenario: it was looked at above.
+                    Some(_) if keys.is_some() || matches!(spec, Spec::Valued { .. }) => {}
                     Some(scope) => {
                         let pattern = match &spec {
                             Spec::Cells { pattern } => Some(pattern),
-                            Spec::Versions { .. } => None,
+                            Spec::Versions { .. } | Spec::Valued { .. } => None,
                         };
                         if let Some(n) = apply_scope(&scope, &slice, pattern, asof, &mut members) {
                             self.missed_lists.insert(key.clone(), self.lists_missed.len());
@@ -2517,8 +2616,11 @@ impl<'e> Req<'e> {
                 }
                 let to = match &spec {
                     Spec::Versions { to, .. } => Some(to.clone()),
-                    Spec::Cells { .. } => None,
+                    Spec::Cells { .. } | Spec::Valued { .. } => None,
                 };
+                if keys.as_ref().is_some_and(|k| lacks_member(k, &members)) {
+                    return Ok(SliceOutcome::NoMember(withdrawn_at, BTreeSet::new()));
+                }
                 lo = members
                     .iter()
                     .map(|m| m.asof.clone())
@@ -2533,8 +2635,9 @@ impl<'e> Req<'e> {
         hashes.dedup();
         let manifest = Manifest::new((*slice).clone(), hashes).map_err(EvalError::InvalidInput)?;
         let s = Arc::new(SliceRead {
+            watch: Arc::new(Watch { key: id.clone(), slice: slice.clone(), keys }),
             key: id,
-            given: given.is_some(),
+            given: given.is_some() && computed,
             entry: manifest.entry(),
             manifest: Arc::new(manifest.canonical()),
             fn_name: fn_name.to_string(),
@@ -2569,11 +2672,122 @@ impl<'e> Req<'e> {
         Ok(SliceOutcome::Ready(s))
     }
 
+    /// What left `slice` of a stored function without a member as of `asof` (SPEC 8.2): the latest tx and the latest asof of
+    /// the withdrawals (at `keys`, when it is read there), or of the departures from the value of a value slice.
+    fn left_out(
+        &self,
+        slice: &Slice,
+        keys: Option<&KeySet>,
+        asof: &str,
+    ) -> Result<Option<(String, String)>, EvalError> {
+        let store = &self.eng.store;
+        match keys {
+            Some(k) => store.slice_withdrawn_latest_at(slice, k, asof).map_err(store_err("slice_withdrawn_latest_at")),
+            None if slice.value_part().is_some() => {
+                store.slice_departed_latest(slice, asof).map_err(store_err("slice_departed_latest"))
+            }
+            None => store.slice_withdrawn_latest(slice, asof).map_err(store_err("slice_withdrawn_latest")),
+        }
+    }
+
+    /// How many rows the store looks at for a value slice, those that ever had the value; 0 for another slice, or when the
+    /// store does not say. More than the work left is an error before they are looked at.
+    fn value_candidates(&self, slice: &Slice) -> Result<u64, EvalError> {
+        if slice.value_part().is_none() {
+            return Ok(0);
+        }
+        let left = self.budget.work_left();
+        let most = usize::try_from(left).unwrap_or(usize::MAX).saturating_add(1);
+        let n = match self.eng.store.value_candidates(slice, most) {
+            Ok(n) => n as u64,
+            Err(datumesh_store::Error::Unsupported(_)) => 0,
+            Err(e) => return Err(store_err("value_candidates")(e)),
+        };
+        if n > left {
+            self.budget.work(n)?;
+        }
+        Ok(n)
+    }
+
+    /// The value slice `slice`, or the slice `slice` at `keys`, in a scenario that may change its column: the members of the
+    /// slice of cells `cells` as the scenario leaves it (`lists_missed` names that one), and of them those with the value or at
+    /// the keys. `id` is the key it is found by in the request. The members passed over count as work.
+    #[allow(clippy::too_many_arguments)]
+    fn taken_from_whole(
+        &mut self,
+        fn_name: &str,
+        slice: Arc<Slice>,
+        cells: Arc<Slice>,
+        desc: Arc<FunctionDescriptor>,
+        spec: Spec,
+        keys: Option<Arc<KeySet>>,
+        id: String,
+        asof: &str,
+    ) -> Result<SliceOutcome, EvalError> {
+        let (Spec::Cells { pattern } | Spec::Valued { pattern }) = spec else {
+            return Err(EvalError::Runtime("a version slice has neither a value nor keys".into()));
+        };
+        let all = match self.slice_at(fn_name, cells, desc, Spec::Cells { pattern }, None, asof, false)? {
+            SliceOutcome::Ready(all) => all,
+            other => return Ok(other),
+        };
+        let value = slice.value_part().map(|(_, value)| value);
+        let taken =
+            |m: &&MemberRec| value.is_none_or(|v| m.value == *v) && keys.as_ref().is_none_or(|k| k.contains(&m.args));
+        let members: Vec<MemberRec> = all.members.iter().filter(taken).cloned().collect();
+        self.budget.work((all.members.len() - members.len()) as u64)?;
+        // Worked out anew nothing reads the times, and what the store keeps by value is not asked.
+        let anew = self.scope.as_ref().is_some_and(|s| s.recalculated);
+        let withdrawn = if anew { None } else { self.left_out(&slice, keys.as_deref(), asof)? };
+        if keys.as_ref().is_some_and(|k| lacks_member(k, &members)) {
+            return Ok(SliceOutcome::NoMember(withdrawn, self.lists_of(asof, &all)));
+        }
+        let mut hashes: Vec<String> = members.iter().map(|m| m.hash.clone()).collect();
+        hashes.sort();
+        hashes.dedup();
+        let manifest = Manifest::new((*slice).clone(), hashes).map_err(EvalError::InvalidInput)?;
+        let place = (asof.to_string(), id.clone());
+        if let Some(n) = self.missed_lists.get(&(asof.to_string(), all.key.clone())).copied() {
+            self.missed_lists.insert(place.clone(), n);
+        }
+        let left = withdrawn.as_ref();
+        let s = Arc::new(SliceRead {
+            watch: Arc::new(Watch { key: id.clone(), slice: slice.clone(), keys }),
+            key: id,
+            given: false,
+            entry: manifest.entry(),
+            manifest: Arc::new(manifest.canonical()),
+            fn_name: fn_name.to_string(),
+            fn_hash: slice.fn_hash().to_string(),
+            computed: false,
+            tx: members.iter().map(|m| m.recorded.clone()).chain(left.map(|w| w.0.clone())).max(),
+            lo: members.iter().map(|m| m.asof.clone()).chain(left.map(|w| w.1.clone())).max(),
+            hi: all.hi.clone(),
+            set: Some(manifest),
+            seen_seq: 0,
+            licences: OnceLock::new(),
+            withdrawn,
+            stands: None,
+            recorded: AtomicBool::new(false),
+            asof: asof.to_string(),
+            members,
+            member_ans: Vec::new(),
+            memo: false,
+            slice,
+        });
+        self.slices.insert(place, s.clone());
+        Ok(SliceOutcome::Ready(s))
+    }
+
     /// Notes a slice read for [`Req::flush`]. Of two reads with one entry, one at given cells stays: its manifest is
-    /// stored whatever the policy.
+    /// stored whatever the policy. One at keys has a place of its own: the whole slice writes its row beside it.
     fn note_slice(&mut self, s: &Arc<SliceRead>) {
-        if s.given || !self.slice_reads.get(&s.entry).is_some_and(|held| held.given) {
-            self.slice_reads.insert(s.entry.clone(), s.clone());
+        let place = match s.keys() {
+            Some(_) => format!("{}@{}", s.entry, s.key),
+            None => s.entry.clone(),
+        };
+        if s.given || !self.slice_reads.get(&place).is_some_and(|held| held.given) {
+            self.slice_reads.insert(place, s.clone());
         }
     }
 
@@ -2875,6 +3089,7 @@ impl<'e> Req<'e> {
             stop: None,
             faulted: false,
             fault_known: MIN_INSTANT.to_string(),
+            fault_tx: None,
             compared: MIN_INSTANT.to_string(),
             future_seen: false,
             at_read: false,
@@ -2891,6 +3106,7 @@ impl<'e> Req<'e> {
             stop,
             faulted,
             fault_known,
+            fault_tx,
             compared,
             future_seen,
             at_read,
@@ -3040,6 +3256,7 @@ impl<'e> Req<'e> {
             computed: !faulted && !at_read && !(asof_read && !declared),
             memo: !faulted,
             known: Some(if faulted { fault_known.max(compared) } else { compared }),
+            tx: fault_tx,
             caught: fault_deps,
             traced: !unmemo,
         };
@@ -3120,7 +3337,8 @@ impl<'e> Req<'e> {
                 facts.latest = k.clone();
             }
         }
-        let tx = facts.tx.clone().unwrap_or_else(|| MIN_INSTANT.to_string());
+        // Later than what was read when a withdrawal made a read fail whose fault the runtime caught.
+        let tx = facts.tx.clone().max(how.tx.clone()).unwrap_or_else(|| MIN_INSTANT.to_string());
         // Each input's answer holds from its `lo` on (its receipt's asof, or later when the
         // answer is a version validated or kept across a change of its own inputs). The latest
         // of these, of the members' asofs, of the transaction times read, and of the start of
@@ -3586,7 +3804,7 @@ impl<'e> Req<'e> {
                     Use::Cell { .. } => None,
                 })
                 .collect();
-            self.slice_reads.retain(|entry, _| cited.contains(entry.as_str()));
+            self.slice_reads.retain(|_, s| cited.contains(s.entry.as_str()));
             // Nothing memoised rests on a receipt that is not stored.
             self.learned.retain(|e| matches!(e, Entry::Value(a) if !dropped.contains(&a.hash)));
             self.to_keep.clear();
@@ -3649,14 +3867,19 @@ impl<'e> Req<'e> {
                 continue;
             }
             let stored = match self.eng.manifests {
-                // No extent gives these members again.
-                _ if s.given => true,
+                // No extent gives these members again, and at keys the whole slice would be listed.
+                _ if s.given || s.keys().is_some() => true,
                 ManifestPolicy::Store => true,
                 ManifestPolicy::MemberSetOnly => false,
                 ManifestPolicy::StoreUpTo(n) => set.members().len() <= n,
             };
             if stored {
                 self.eng.store.put_manifest(&s.manifest).map_err(|e| StoreError::new("put_manifest", e))?;
+            }
+            // Read at keys it has no row: one entry has one row, by which a reader of the whole slice would be judged.
+            if s.keys().is_some() {
+                s.recorded.store(true, Ordering::Release);
+                continue;
             }
             // The members' distinct licences (G3): from their receipts, as the rule reads them.
             let mut row = datumesh_store::MemberSet::from_manifest(set, s.tx.as_deref(), &s.asof);
@@ -3678,6 +3901,14 @@ impl<'e> Req<'e> {
                 }
             };
             put.map_err(|e| StoreError::new("put_receipt", e))?;
+        }
+        // Which entries were read at keys, before the version that a later request judges by them.
+        let keyed: Vec<KeyedRead> = self.fresh.iter().filter(|f| f.computed).flat_map(keyed_reads).collect();
+        if !keyed.is_empty() {
+            match self.eng.store.put_keyed_reads(&keyed) {
+                Ok(()) | Err(datumesh_store::Error::Unsupported(_)) => {}
+                Err(e) => return Err(StoreError::new("put_keyed_reads", e).into()),
+            }
         }
         // The versions, those with a check many in one transaction. Another receipt at a version's cell, tx and asof is
         // kept: the answer stands, as a receipt in the store that is not a computed version.
@@ -3716,6 +3947,27 @@ impl<'e> Req<'e> {
         self.slice_reads.clear();
         Ok(())
     }
+}
+
+/// The entries of a new receipt that were read at keys, and in no other way beside that.
+fn keyed_reads(f: &Fresh) -> Vec<KeyedRead> {
+    let slices: Vec<&Arc<SliceRead>> = f
+        .inputs
+        .iter()
+        .filter_map(|u| match u {
+            Use::Slice(s) => Some(s),
+            Use::Cell { .. } => None,
+        })
+        .collect();
+    let alone = |s: &SliceRead| slices.iter().filter(|o| o.entry == s.entry).count() == 1;
+    let at = |s: &&Arc<SliceRead>| s.keys().filter(|_| alone(s)).map(|k| KeyedRead::new(&f.hash, &s.entry, k.names()));
+    slices.iter().filter_map(at).collect()
+}
+
+/// Whether one of the keys has none of `members`.
+fn lacks_member(keys: &KeySet, members: &[MemberRec]) -> bool {
+    let found: HashSet<Vec<Scalar>> = members.iter().filter_map(|m| keys.key_of(&m.args)).collect();
+    keys.keys().any(|k| !found.contains(k))
 }
 
 /// A dependent computed cell a receipt reads ([`Req::scope_order`]).
@@ -3859,7 +4111,8 @@ struct Reader<'r, 'e> {
     asof: String,
     desc: &'r FunctionDescriptor,
     budget: Budget,
-    /// What was read, by entry (and the transaction time of a cell read at one).
+    /// What was read, by entry (and the transaction time of a cell read at one, or the key of a slice read at keys: beside
+    /// it the same entry may be the whole slice, and the answer rests on both).
     read: BTreeMap<(String, Option<String>), Rd>,
     /// The names relied on, with their hashes.
     names: Names,
@@ -3867,6 +4120,8 @@ struct Reader<'r, 'e> {
     /// A read returned a fault (the runtime may have caught it), and since when it holds.
     faulted: bool,
     fault_known: String,
+    /// The latest tx of the withdrawals a failed read met ([`SliceOutcome::NoMember`]).
+    fault_tx: Option<String>,
     /// The latest instant `asof_compare` found at or before the asof: an asof candidate.
     compared: String,
     /// A time after the asof was established (`E_FORMULA_FUTURE` may be reported).
@@ -4023,7 +4278,7 @@ impl Reader<'_, '_> {
                 // 1 + members, once the members are obtained.
                 self.budget.charge_shared(1 + s.members.len() as u64)?;
                 self.lists_missed.extend(self.req.lists_of(&asof, &s));
-                self.read.insert((s.entry.clone(), None), Rd::Slice(s.clone()));
+                self.read.insert((s.entry.clone(), s.keys().map(|_| s.key.clone())), Rd::Slice(s.clone()));
                 Ok(s)
             }
             SliceOutcome::Pending(list) => {
@@ -4033,6 +4288,15 @@ impl Reader<'_, '_> {
             SliceOutcome::Absent(known, below) => {
                 self.lists_missed.extend(below);
                 self.fault(&known, None);
+                Err(EvalError::Fault(Fault::Absent))
+            }
+            // The fault rests on what no input names: on there being no such cell at the keys. So neither it nor what a runtime
+            // puts in its place is kept, in the memo or as a computed version (`Reader::fault` with no cell).
+            SliceOutcome::NoMember(left, below) => {
+                self.lists_missed.extend(below);
+                let (tx, known) = left.unzip();
+                self.fault_tx = self.fault_tx.take().max(tx);
+                self.fault(known.as_deref().unwrap_or(MIN_INSTANT), None);
                 Err(EvalError::Fault(Fault::Absent))
             }
             SliceOutcome::Stopped(fa, below) => {
@@ -4152,6 +4416,59 @@ impl Inputs for Reader<'_, '_> {
                 return Err(EvalError::Runtime(format!("{fn_name} is stored: its slice has the cells recorded")));
             }
             let given = Given::new(&slice, &desc, pattern, cells).map_err(EvalError::InvalidInput)?;
+            let spec = Spec::Cells { pattern: pattern.clone() };
+            let s = self.slice_read(fn_name, Arc::new(slice), desc, spec, Some(&given))?;
+            Ok(s.members.iter().map(|m| Member::new(m.args.clone(), m.input())).collect())
+        })();
+        self.guard(r)
+    }
+
+    fn read_where(&mut self, fn_name: &str, pattern: &SlicePattern, value: &Scalar) -> Result<Vec<Member>, EvalError> {
+        if let Some(e) = self.stopped() {
+            return Err(e);
+        }
+        let r = (|| {
+            self.declared(fn_name)?;
+            let asof = self.asof.clone();
+            let (fn_hash, desc) = self.function(fn_name, &asof, None)?;
+            let cells = cells_slice(fn_name, &fn_hash, &desc, pattern).map_err(EvalError::InvalidInput)?;
+            if desc.lang != STORED {
+                return Err(EvalError::Runtime(format!("{fn_name} is computed: its cells have no recorded values")));
+            }
+            // A row recorded with a value of another type than the declared one does not have the value (SPEC 15.13).
+            if value.ty() != desc.signature.returns.ty {
+                return Err(EvalError::InvalidInput(CoreError::new(
+                    ErrorCode::CanonType,
+                    "$.value.type",
+                    "the value is not of the function's return type",
+                )));
+            }
+            let slice = Slice::by_value(cells, value.clone()).map_err(EvalError::InvalidInput)?;
+            let spec = Spec::Valued { pattern: pattern.clone() };
+            let s = self.slice_read(fn_name, Arc::new(slice), desc, spec, None)?;
+            Ok(s.members.iter().map(|m| Member::new(m.args.clone(), m.input())).collect())
+        })();
+        self.guard(r)
+    }
+
+    fn read_slice_at_keys(
+        &mut self,
+        fn_name: &str,
+        pattern: &SlicePattern,
+        keys: &KeySet,
+    ) -> Result<Vec<Member>, EvalError> {
+        if let Some(e) = self.stopped() {
+            return Err(e);
+        }
+        let r = (|| {
+            self.declared(fn_name)?;
+            let asof = self.asof.clone();
+            let (fn_hash, desc) = self.function(fn_name, &asof, None)?;
+            let slice = cells_slice(fn_name, &fn_hash, &desc, pattern).map_err(EvalError::InvalidInput)?;
+            if desc.lang != STORED {
+                return Err(EvalError::Runtime(format!("{fn_name} is computed: its slice is read at given cells")));
+            }
+            let given = Given::at_keys(&slice, &desc, pattern, keys.clone()).map_err(EvalError::InvalidInput)?;
             let spec = Spec::Cells { pattern: pattern.clone() };
             let s = self.slice_read(fn_name, Arc::new(slice), desc, spec, Some(&given))?;
             Ok(s.members.iter().map(|m| Member::new(m.args.clone(), m.input())).collect())

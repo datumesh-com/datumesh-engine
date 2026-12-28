@@ -6,6 +6,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use datumesh_core::{Args, Cell, FunctionDescriptor, Scalar};
+use datumesh_store::KeySet;
 
 use crate::error::EvalError;
 
@@ -235,6 +236,36 @@ pub trait Inputs {
         Err(EvalError::Runtime("these inputs offer no slice at given cells".into()))
     }
 
+    /// The members of the slice of the stored function `fn_name` with `pattern` whose value is `value` (SPEC 15.13, "The rows
+    /// whose value is this"; provisional), in key order: the same type and text, and none is no fault. `value` is of the
+    /// function's return type and no blob. The entry is that of the value slice, so the reader rests on these rows and on no
+    /// others; a row that left counts for the time. Costs 1 + the members found; the rows that once had the value and are
+    /// looked at for it count as work of the request, not as fuel.
+    ///
+    /// Provided: [`EvalError::Runtime`] (an `Inputs` that offers none; the engine's inputs override it, and one that wraps
+    /// another passes it on).
+    fn read_where(&mut self, fn_name: &str, pattern: &SlicePattern, value: &Scalar) -> Result<Vec<Member>, EvalError> {
+        let _ = (fn_name, pattern, value);
+        Err(EvalError::Runtime("these inputs offer no rows by value".into()))
+    }
+
+    /// [`read_slice`](Inputs::read_slice) of the stored function `fn_name`, only at the keys `keys` of some of the open or
+    /// ranged arguments of `pattern` (SPEC 15.13, a `for_each` whose every list is a `where`; provisional). Every key has at
+    /// least one cell with a value, or the read is `E_FORMULA_ABSENT`; one of another type, or outside the range of its
+    /// argument, is an error. The slice object is that of `read_slice`; the engine stores the manifest whatever its policy. The
+    /// lists the keys come from are read, and are inputs, by themselves. Costs 1 + members.
+    ///
+    /// Provided: [`EvalError::Runtime`], as [`read_where`](Inputs::read_where).
+    fn read_slice_at_keys(
+        &mut self,
+        fn_name: &str,
+        pattern: &SlicePattern,
+        keys: &KeySet,
+    ) -> Result<Vec<Member>, EvalError> {
+        let _ = (fn_name, pattern, keys);
+        Err(EvalError::Runtime("these inputs offer no slice at keys".into()))
+    }
+
     /// The versions of the stored cell of `fn_name` with `args` whose `tx` is in `[from, to]`,
     /// as known as of the evaluation's asof, ascending by `tx` (SPEC 15.13 `versions`): a
     /// version slice, one `inputs` entry, `to` a candidate for the receipt's `asof`. `to` after
@@ -455,6 +486,12 @@ impl Budget {
 
     pub(crate) fn work_limit(&self) -> u64 {
         self.lock().work_limit
+    }
+
+    /// The work left.
+    pub(crate) fn work_left(&self) -> u64 {
+        let m = self.lock();
+        m.work_limit.saturating_sub(m.work)
     }
 
     /// Another handle on the same meter.

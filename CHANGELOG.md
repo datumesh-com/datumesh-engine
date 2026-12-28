@@ -4,6 +4,18 @@ All notable changes to `datumesh-engine`.
 
 ## Unreleased
 
+**The rows whose value is this** (provisional; SPEC 15.13). `Inputs::read_where(fn, pattern, value)` gives the members of a slice of a
+stored function whose value is `value`; the figure rests on those rows and on what left them, and on no others. `Inputs::read_slice_at_keys(fn,
+pattern, keys)` (`KeySet`) reads another stored function only at the keys of such rows. Both are provided methods, `EvalError::Runtime` by default:
+a wrapper of the engine's inputs passes them on. A figure is found again when a row comes in, though nothing it cites names the row, when
+one leaves, and when one is recorded late: `stored_version_added` asks the store for every value the cell ever had. The rows that once
+had the value and are looked at for it count as work, not as fuel. A read at keys is never kept as a list, writes no member-set row and always stores
+its manifest; the store records which entry of a receipt was read so, and an entry of which that is not known is judged as the whole list. A
+figure that caught the fault of such a read is not kept. In a what-if both are taken from the slice of cells as the scenario leaves
+it, and `recheck` works a value slice out from the versions. Requires the next datumesh-core and datumesh-store (migration 24, SQLite 20). A figure without them is
+read, charged and signed as before, but for one repair: of several withdrawals in a list, the latest `tx` and the latest `asof` count each by
+itself (SPEC 8.2).
+
 **A formula can stop** (provisional; SPEC 15.12): a runtime returns `EvalError::Stopped(text)`, and the cell and every cell that
 reads it have no value, with that text: `Answer::Stopped(Stopped { cell, text, said })`, `cell` the one whose own formula stopped, and
 `EngineError::Stopped` in a scenario. Nothing catches it, whatever a runtime returns after such a read. A stop is memoised as a fault,

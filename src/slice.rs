@@ -3,9 +3,11 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use datumesh_core::json::Value;
 use datumesh_core::{Arg, Args, Cell, Error, ErrorCode, FunctionDescriptor, Scalar, Slice, Type};
+use datumesh_store::KeySet;
 
 use crate::runtime::{Pattern, SlicePattern};
 
@@ -20,6 +22,8 @@ pub(crate) enum Spec {
     /// The versions of one stored cell with `tx` in `[from, to]` (the slice object has the
     /// cell and `from`; `to` is an asof candidate).
     Versions { to: String },
+    /// The cells of a stored function matching a pattern whose value is the one the slice object has.
+    Valued { pattern: SlicePattern },
 }
 
 /// Two lexical values of `ty` in the type's order (SPEC 15.13): numbers and integers
@@ -168,6 +172,10 @@ pub(crate) fn spec_of(slice: &Slice) -> Option<Spec> {
         Cell::from_value(get("cell")?).ok()?;
         return Some(Spec::Versions { to: get("to")?.as_str()?.to_string() });
     }
+    if let Some((cells, _)) = slice.value_part() {
+        let Some(Spec::Cells { pattern }) = spec_of(cells) else { return None };
+        return Some(Spec::Valued { pattern });
+    }
     let Value::Object(args) = get("args")? else { return None };
     let mut pattern = BTreeMap::new();
     for (k, a) in args {
@@ -264,10 +272,14 @@ pub(crate) fn extent_cells(
 }
 
 /// The cells a runtime gives for a slice of a computed function, in place of its extent (SPEC 15.13, "A slice at the keys
-/// of a list"): in key order, each once.
+/// of a list"): in key order, each once. Or, for a stored function, the keys at which its cells are read: which cells stand
+/// there only the store knows.
 #[derive(Debug)]
 pub(crate) struct Given {
+    /// None for a stored function.
     pub(crate) cells: Vec<Cell>,
+    /// Of a stored function, and only then.
+    pub(crate) keys: Option<Arc<KeySet>>,
     /// The key the read is kept and found by. The slice object does not say which cells were given, so its id alone
     /// would find the members of one list for another's: the id, and a hash of the cells' open arguments.
     pub(crate) key: String,
@@ -339,7 +351,51 @@ impl Given {
             }
         }
         let key = format!("{}@{}", slice.id(), datumesh_core::sha256_hex(open.as_bytes()));
-        Ok(Given { cells: list.into_iter().map(cell).collect(), key })
+        Ok(Given { cells: list.into_iter().map(cell).collect(), keys: None, key })
+    }
+
+    /// The keys `keys` of the slice of cells `slice` of a stored function: of open or ranged arguments of `pattern`, each value
+    /// of its argument's type and within its range.
+    pub(crate) fn at_keys(
+        slice: &Slice,
+        desc: &FunctionDescriptor,
+        pattern: &SlicePattern,
+        keys: KeySet,
+    ) -> Result<Given, Error> {
+        if keys.len() as u128 > MAX_CELLS {
+            return Err(invalid(ErrorCode::CanonLimit, "$.args".into(), "a slice at more than 1,048,576 keys"));
+        }
+        let outside = |k: &str| invalid(ErrorCode::Slice, format!("$.args.{k}"), "a key is not one of the slice's");
+        let mut text = String::new();
+        let mut put = |t: &str| {
+            // Each with its length before it: no two sets of keys give one text.
+            text.push_str(&t.len().to_string());
+            text.push(':');
+            text.push_str(t);
+        };
+        for (i, n) in keys.names().iter().enumerate() {
+            let ty = desc.signature.args.get(n).map(|d| d.ty).ok_or_else(|| outside(n))?;
+            let p = pattern.get(n).filter(|p| !matches!(p, Pattern::Value(_))).ok_or_else(|| outside(n))?;
+            let within = |v: &Scalar| {
+                v.ty() == ty
+                    && match p {
+                        Pattern::Range { lo, hi } => {
+                            cmp_lexical(ty, lo.lexical(), v.lexical()) != Ordering::Greater
+                                && cmp_lexical(ty, v.lexical(), hi.lexical()) != Ordering::Greater
+                        }
+                        _ => true,
+                    }
+            };
+            if !keys.keys().all(|k| k.get(i).is_some_and(within)) {
+                return Err(outside(n));
+            }
+            put(n);
+        }
+        put("");
+        // The types are the arguments', so the texts alone tell the keys apart.
+        keys.keys().flatten().for_each(|v| put(v.lexical()));
+        let key = format!("{}@keys:{}", slice.id(), datumesh_core::sha256_hex(text.as_bytes()));
+        Ok(Given { cells: Vec::new(), keys: Some(Arc::new(keys)), key })
     }
 }
 

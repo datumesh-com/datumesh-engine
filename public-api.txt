@@ -1,4 +1,5 @@
 pub mod datumesh_engine
+pub use datumesh_engine::KeySet
 #[non_exhaustive] pub enum datumesh_engine::Answer
 pub datumesh_engine::Answer::NotCovered
 pub datumesh_engine::Answer::NotCovered::fault: core::option::Option<datumesh_core::envelope::Fault>
@@ -466,7 +467,9 @@ pub fn datumesh_engine::Inputs::read_cell(&mut self, &str, &datumesh_core::model
 pub fn datumesh_engine::Inputs::read_pinned(&mut self, &str, &str, &datumesh_core::model::Args) -> core::result::Result<datumesh_engine::Input, datumesh_engine::EvalError>
 pub fn datumesh_engine::Inputs::read_slice(&mut self, &str, &datumesh_engine::SlicePattern) -> core::result::Result<alloc::vec::Vec<datumesh_engine::Member>, datumesh_engine::EvalError>
 pub fn datumesh_engine::Inputs::read_slice_at(&mut self, &str, &datumesh_engine::SlicePattern, &[datumesh_core::model::Args]) -> core::result::Result<alloc::vec::Vec<datumesh_engine::Member>, datumesh_engine::EvalError>
+pub fn datumesh_engine::Inputs::read_slice_at_keys(&mut self, &str, &datumesh_engine::SlicePattern, &datumesh_store::KeySet) -> core::result::Result<alloc::vec::Vec<datumesh_engine::Member>, datumesh_engine::EvalError>
 pub fn datumesh_engine::Inputs::read_versions(&mut self, &str, &datumesh_core::model::Args, &str, &str) -> core::result::Result<alloc::vec::Vec<datumesh_engine::Input>, datumesh_engine::EvalError>
+pub fn datumesh_engine::Inputs::read_where(&mut self, &str, &datumesh_engine::SlicePattern, &datumesh_core::model::Scalar) -> core::result::Result<alloc::vec::Vec<datumesh_engine::Member>, datumesh_engine::EvalError>
 pub fn datumesh_engine::Inputs::receipt_terms(&mut self, &str) -> core::result::Result<core::option::Option<datumesh_engine::ReceiptTerms>, datumesh_engine::EvalError>
 pub trait datumesh_engine::Runtime: core::marker::Send + core::marker::Sync
 pub fn datumesh_engine::Runtime::asof_dependent(&self, &datumesh_core::descriptor::FunctionDescriptor) -> bool

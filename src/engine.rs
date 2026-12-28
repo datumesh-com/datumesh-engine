@@ -18,7 +18,7 @@ use crate::check::{check_args, check_no_slice};
 use crate::clock::{Clock, SystemClock};
 use crate::error::{ConfigError, EngineError, EvalError, Stopped, StoreError};
 use crate::eval::{exhausted, is_instant, parse_stored, Done, Req, Use};
-use crate::memo::{Limits, Memo};
+use crate::memo::{Added, Limits, Memo};
 use crate::runtime::{Budget, Runtime, Stopping};
 use crate::slice::{extent_cells, spec_of, Spec};
 
@@ -789,6 +789,9 @@ impl Engine {
     /// over a stored function (or an evaluation is running), the engine reads the cell's
     /// latest receipt from the store to match it against their patterns. If that read fails,
     /// every answer that read such a slice is dropped.
+    ///
+    /// An answer over the rows of a value (provisional) is found by every value the cell's versions ever recorded, asked of
+    /// the store and not taken from the latest: the row may have left the value, or have had it for a while between two others.
     pub fn stored_version_added(&self, cell_id: &str) {
         let receipt = if self.memo.wants_receipts() {
             self.store
@@ -800,11 +803,15 @@ impl Engine {
                 .filter(|v| !v.withdrawn)
                 .and_then(|v| self.store.receipt(&v.receipt_hash).map(|b| b.into_owned()))
                 .and_then(|b| datumesh_core::Receipt::from_json(&b).ok())
-                .map(Arc::new)
         } else {
             None
         };
-        self.memo.invalidate(cell_id, receipt);
+        let added = receipt.map(|receipt| {
+            // Not known: every answer over the rows of a value that the cell may have had is dropped.
+            let values = if self.memo.wants_values() { self.store.cell_values(cell_id).ok() } else { None };
+            Arc::new(Added { receipt, values })
+        });
+        self.memo.invalidate(cell_id, added);
     }
 
     /// The manifest of the slice entry `entry` as of `asof` (CONTRACT-guard-patch G5, G10): the held

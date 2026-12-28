@@ -21,7 +21,8 @@
 //! invalidation with the new version's receipt drops the readers of every registered slice
 //! that contains it (`Slice::contains`); without the receipt, every such reader. Versions
 //! added while evaluations run are kept with their revision, and [`Memo::end`] refuses an
-//! answer one of whose slices contains one added after the evaluation began. Members of
+//! answer one of whose slices contains one added after the evaluation began. A slice of the rows of one value is found by
+//! every value the cell ever recorded ([`Added`]), and one read at keys by its cells and its keys ([`Watch`]). Members of
 //! slices over computed functions are in the index like single inputs, but not those of a list kept between requests: the
 //! list outlives its members' answers, and with them their way from the stored cells. An answer that read one depends on
 //! the stored functions the list rests on, any version of which ends the list too.
@@ -56,7 +57,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use datumesh_core::{Receipt, Slice};
+use datumesh_core::{Receipt, Scalar, Slice};
+use datumesh_store::KeySet;
 
 use crate::engine::MemoStats;
 use crate::eval::{Ans, FaultAns, SliceRead, Use};
@@ -114,7 +116,7 @@ impl Entry {
         }
     }
 
-    fn patterns(&self) -> Vec<&Arc<Slice>> {
+    fn patterns(&self) -> Vec<&Arc<Watch>> {
         match self {
             Entry::Value(a) => a.patterns().collect(),
             Entry::Fault(f) => f.patterns().collect(),
@@ -141,8 +143,44 @@ pub(crate) struct Memo {
 /// A cell id, or the entry of a slice over a computed function: one text, shared by the index.
 type Id = Arc<str>;
 
+/// By what a new stored version finds the answers that read a slice over a stored function.
+#[derive(Debug)]
+pub(crate) struct Watch {
+    /// [`SliceRead::key`]: the slice id does not say at which keys it was read.
+    pub(crate) key: String,
+    pub(crate) slice: Arc<Slice>,
+    /// The keys it was read at; none for the whole slice.
+    pub(crate) keys: Option<Arc<KeySet>>,
+}
+
+impl Watch {
+    /// Whether the slice may have changed with the version: its cell is one of the slice, new or known, at one of the keys,
+    /// and for a value slice one that ever had the value. What the cell had before is in no receipt of the new version.
+    fn catches(&self, v: &Added) -> bool {
+        let (cells, value) = match self.slice.value_part() {
+            Some((cells, value)) => (cells, Some(value)),
+            None => (&*self.slice, None),
+        };
+        cells.contains(&v.receipt)
+            && value.is_none_or(|d| v.receipt.value() == d || v.values.as_ref().is_none_or(|all| all.contains(d)))
+            && self.keys.as_ref().is_none_or(|k| k.contains(&v.receipt.cell().args))
+    }
+
+    fn by_value(&self) -> bool {
+        self.slice.value_part().is_some()
+    }
+}
+
+/// A stored version that was added: a receipt of its cell, and every value the cell's versions recorded, none when that is
+/// not known (then it may be any).
+#[derive(Debug)]
+pub(crate) struct Added {
+    pub(crate) receipt: Receipt,
+    pub(crate) values: Option<Vec<Scalar>>,
+}
+
 /// A slice and the cells whose answers read it.
-type Readers = (Arc<Slice>, HashSet<Id>);
+type Readers = (Arc<Watch>, HashSet<Id>);
 
 /// A cell's place: its answers and what reads what. It stays while there is an answer or a reader.
 #[derive(Default)]
@@ -159,7 +197,7 @@ struct Node {
     readers: HashSet<Id>,
     /// What its answers read: the other end of `readers`, and of `State::patterns`.
     reads: Vec<Id>,
-    patterns: Vec<Arc<Slice>>,
+    patterns: Vec<Arc<Watch>>,
     /// The stored functions its answers follow (`State::functions`).
     fns: Vec<Id>,
 }
@@ -192,19 +230,21 @@ struct State {
     dirty: HashMap<String, u64>,
     /// Revisions at which running evaluations began, with how many began at each.
     active: BTreeMap<u64, usize>,
-    /// The slices over stored functions that held answers read, by function hash and slice
-    /// id, with the cells whose answers read them: a new stored version of a cell the slice
+    /// The slices over stored functions that held answers read, by function hash and key
+    /// ([`Watch::key`]), with the cells whose answers read them: a new stored version of a cell the slice
     /// contains drops them.
     patterns: HashMap<String, HashMap<String, Readers>>,
     pattern_count: usize,
+    /// How many of them are of the rows of one value.
+    value_count: usize,
     pattern_edges: usize,
     /// Stored functions, by hash, with the cells whose answers read a kept list that rests on them: any new version of
     /// one drops them.
     functions: HashMap<Id, HashSet<Id>>,
     function_edges: usize,
-    /// Stored versions added while evaluations ran, with the revision: their receipt (none
-    /// when it could not be read), to refuse answers of slices they fall into.
-    added: Vec<(u64, Option<Arc<Receipt>>)>,
+    /// Stored versions added while evaluations ran, with the revision: what is known of them (none
+    /// when the receipt could not be read), to refuse answers of slices they fall into.
+    added: Vec<(u64, Option<Arc<Added>>)>,
     /// The revision of the last [`Memo::clear`]: an evaluation that began before it keeps
     /// nothing (it may have read what the clear was for). Since 0.8.1.
     cleared: u64,
@@ -324,9 +364,9 @@ impl Memo {
                 // A version added since, of a cell one of its slices contains.
                 for (rev, r) in s.added.iter().filter(|(rev, _)| *rev > start) {
                     let hit = match r {
-                        Some(r) => {
-                            let f = &r.cell().fn_hash;
-                            patterns.iter().any(|p| p.fn_hash() == f && p.contains(r)) || e.fns().any(|x| x == f)
+                        Some(v) => {
+                            let f = &v.receipt.cell().fn_hash;
+                            patterns.iter().any(|p| p.catches(v)) || e.fns().any(|x| x == f)
                         }
                         None => !patterns.is_empty() || e.fns().next().is_some(),
                     };
@@ -361,11 +401,16 @@ impl Memo {
         s.pattern_count > 0 || !s.functions.is_empty() || !s.active.is_empty()
     }
 
-    /// A stored version of `cell_id` was added (its receipt `receipt`, when known): drops its
-    /// answers and those of every cell that read it, or read a slice containing it,
+    /// Whether [`invalidate`](Memo::invalidate) needs the values of the cell too: some answer read the rows of a value.
+    pub(crate) fn wants_values(&self) -> bool {
+        self.lock().value_count > 0
+    }
+
+    /// A stored version of `cell_id` was added (what is known of it in `added`): drops its
+    /// answers and those of every cell that read it, or read a slice it falls into (see [`Watch::catches`]),
     /// transitively. Without the receipt, every answer that read a slice over a stored
     /// function is dropped.
-    pub(crate) fn invalidate(&self, cell_id: &str, receipt: Option<Arc<Receipt>>) {
+    pub(crate) fn invalidate(&self, cell_id: &str, added: Option<Arc<Added>>) {
         let mut gone = Vec::new();
         let mut s = self.lock();
         s.rev += 1;
@@ -373,23 +418,28 @@ impl Memo {
         let track = !s.active.is_empty();
         let mut queue: Vec<Id> = vec![Id::from(cell_id)];
         // The readers of slices the new version falls into.
-        match &receipt {
-            Some(r) => {
-                if let Some(by_id) = s.patterns.get_mut(&r.cell().fn_hash) {
-                    by_id.retain(|_, (slice, readers)| {
-                        if slice.contains(r) {
+        match &added {
+            Some(v) => {
+                let f = &v.receipt.cell().fn_hash;
+                let mut by_value = 0;
+                if let Some(by_id) = s.patterns.get_mut(f) {
+                    by_id.retain(|_, (watch, readers)| {
+                        if watch.catches(v) {
                             queue.extend(readers.drain());
+                            by_value += usize::from(watch.by_value());
                             false
                         } else {
                             true
                         }
                     });
                     if by_id.is_empty() {
-                        s.patterns.remove(&r.cell().fn_hash);
+                        s.patterns.remove(f);
                     }
                 }
+                s.value_count -= by_value;
             }
             None => {
+                s.value_count = 0;
                 for (_, by_id) in s.patterns.drain() {
                     for (_, (_, readers)) in by_id {
                         queue.extend(readers);
@@ -399,8 +449,8 @@ impl Memo {
         }
         s.pattern_edges -= queue.len() - 1;
         // The readers of kept lists over computed functions that rest on its function.
-        let lists: Vec<HashSet<Id>> = match &receipt {
-            Some(r) => s.functions.remove(r.cell().fn_hash.as_str()).into_iter().collect(),
+        let lists: Vec<HashSet<Id>> = match &added {
+            Some(v) => s.functions.remove(v.receipt.cell().fn_hash.as_str()).into_iter().collect(),
             None => s.functions.drain().map(|(_, readers)| readers).collect(),
         };
         for readers in lists {
@@ -409,7 +459,7 @@ impl Memo {
         }
         s.pattern_count = s.patterns.values().map(HashMap::len).sum();
         if track {
-            s.added.push((rev, receipt));
+            s.added.push((rev, added));
         }
         let mut seen: HashSet<Id> = HashSet::new();
         while let Some(c) = queue.pop() {
@@ -455,6 +505,7 @@ impl Memo {
             std::mem::replace(&mut s.held, held),
         );
         s.pattern_count = 0;
+        s.value_count = 0;
         s.pattern_edges = 0;
         s.function_edges = 0;
         s.count = 0;
@@ -695,14 +746,15 @@ impl State {
                     self.edge(&l.entry, &id);
                 }
                 Use::Slice(l) => {
-                    let p = &l.slice;
-                    let by_id = self.patterns.entry(p.fn_hash().to_string()).or_default();
+                    let p = &l.watch;
+                    let by_id = self.patterns.entry(p.slice.fn_hash().to_string()).or_default();
                     let mut made = false;
-                    let (_, readers) = by_id.entry(p.id().to_string()).or_insert_with(|| {
+                    let (_, readers) = by_id.entry(p.key.clone()).or_insert_with(|| {
                         made = true;
                         (p.clone(), HashSet::new())
                     });
                     self.pattern_count += usize::from(made);
+                    self.value_count += usize::from(made && p.by_value());
                     if readers.insert(id.clone()) {
                         self.pattern_edges += 1;
                         if let Some(n) = self.nodes.get_mut(&id) {
@@ -759,16 +811,17 @@ impl State {
                 }
             }
             for p in patterns {
-                let Some(by_id) = self.patterns.get_mut(p.fn_hash()) else { continue };
-                let Some((_, readers)) = by_id.get_mut(p.id()) else { continue };
+                let Some(by_id) = self.patterns.get_mut(p.slice.fn_hash()) else { continue };
+                let Some((_, readers)) = by_id.get_mut(&p.key) else { continue };
                 if readers.remove(&id) {
                     self.pattern_edges -= 1;
                 }
                 if readers.is_empty() {
-                    by_id.remove(p.id());
+                    by_id.remove(&p.key);
                     self.pattern_count -= 1;
+                    self.value_count -= usize::from(p.by_value());
                     if by_id.is_empty() {
-                        self.patterns.remove(p.fn_hash());
+                        self.patterns.remove(p.slice.fn_hash());
                     }
                 }
             }

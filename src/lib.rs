@@ -385,6 +385,8 @@ mod whatif;
 
 pub use acceptance::LOCAL_DERIVATION_LICENCE;
 pub use clock::{Clock, SystemClock};
+/// The keys a runtime reads a slice at ([`Inputs::read_slice_at_keys`]). Provisional.
+pub use datumesh_store::KeySet;
 pub use engine::{
     Answer, Engine, EngineBuilder, ManifestPolicy, MemoStats, ReceiptResolver, SummaryFn, DEFAULT_DEPTH_LIMIT,
     DEFAULT_FUEL, DEFAULT_MEMO_CAPACITY, DEFAULT_WORK_FACTOR,

@@ -58,6 +58,13 @@ pub trait Elsewhere {
     /// of an earlier one (`asof(c, T)`) when it does. While no evaluation waits.
     fn says(&self, fn_name: &str, fn_hash: &str, at: &str) -> bool;
 
+    /// Whether the cells of the function `fn_name` are another mesh's, which may be asked for them whatever its class says.
+    /// What lies below such a cell is that mesh's to say (SPEC 16.10): where a check is or may be below, the cell itself is
+    /// asked for, once, and nothing below it is looked at. So a figure over another mesh's year asks one question, not one
+    /// for each day, and what that mesh did not look at is not lost. Asked once for each function that has such a one below
+    /// it, while no evaluation waits.
+    fn theirs(&self, fn_name: &str) -> bool;
+
     /// What that mesh says of `cell` as of `asof`, less what this reader may not be told; `None` when it is not known: the
     /// cell's function then counts as one `not_checked`. Asked at most once for each cell, while no evaluation waits.
     fn checks(&self, cell: &Cell, asof: &str) -> Option<Checks>;
@@ -214,6 +221,10 @@ struct Functions {
     here: HashSet<String>,
     /// Those that read such a one, at any depth.
     below: Arc<HashSet<String>>,
+    /// Another mesh's functions below which a check is as of the figure's instant: their cells are asked for there.
+    theirs: HashSet<String>,
+    /// And those below which one may have been at another instant.
+    theirs_then: HashSet<String>,
     /// Whether another mesh says it, by name, hash and instant.
     elsewhere: HashMap<(String, String, String), bool>,
 }
@@ -230,8 +241,13 @@ impl Functions {
         *self.elsewhere.entry(key).or_insert_with(|| other.says(name, hash, at))
     }
 
-    /// What was said, when it was asked.
-    fn said_elsewhere(&self, name: &str, hash: &str, at: &str, ask: &ChecksRequest<'_>) -> Option<bool> {
+    /// Whether another mesh says it of a cell as of `at`, or of what is below it; `now`: that is the figure's instant. None
+    /// when it was not asked yet.
+    fn said_elsewhere(&self, name: &str, hash: &str, at: &str, now: bool, ask: &ChecksRequest<'_>) -> Option<bool> {
+        let theirs = if now { &self.theirs } else { &self.theirs_then };
+        if theirs.contains(name) {
+            return Some(true);
+        }
         match ask.elsewhere {
             None => Some(false),
             Some(_) => self.elsewhere.get(&(name.to_string(), hash.to_string(), at.to_string())).copied(),
@@ -253,6 +269,8 @@ struct Node {
 /// How far a walk has come.
 #[derive(Default)]
 struct Walking {
+    /// The figure's instant.
+    asof: String,
     /// The place of each cell in `nodes`, by id and instant.
     places: HashMap<(String, String), usize>,
     nodes: Vec<Node>,
@@ -275,6 +293,20 @@ struct Walked {
 /// Whether the error is the store's: then nothing can be said.
 fn of_store(e: &EngineError) -> bool {
     matches!(e, EngineError::Store(_) | EngineError::InputUnavailable { .. })
+}
+
+/// The names that read one of `names`, at any depth; `readers`: for each name those that read it.
+fn above<'n>(readers: &'n HashMap<String, Vec<String>>, names: impl Iterator<Item = &'n String>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut rise: Vec<&String> = names.collect();
+    while let Some(name) = rise.pop() {
+        for reader in readers.get(name).into_iter().flatten() {
+            if out.insert(reader.clone()) {
+                rise.push(reader);
+            }
+        }
+    }
+    out
 }
 
 /// The canonical call of a check's cell (SPEC 16.7), with its instant when that is not the figure's.
@@ -402,7 +434,7 @@ impl Engine {
         }
         let lock = || alone.then(|| self.evaluator.lock().unwrap_or_else(|p| p.into_inner()));
         let mut walked = Walked::default();
-        let mut way = Walking { left: ask.limit, ..Walking::default() };
+        let mut way = Walking { asof: asof.to_string(), left: ask.limit, ..Walking::default() };
         for (root, at) in roots {
             let place = (root.id(), at.clone());
             if way.places.contains_key(&place) {
@@ -485,30 +517,31 @@ impl Engine {
     ) -> Result<Functions, EngineError> {
         let mut out = Functions { here: checked, ..Functions::default() };
         let mut readers = HashMap::new();
-        let earlier = self.readers_of(roots, asof, Some(ask), &mut out, &mut readers)?;
+        let mut then = HashSet::new();
+        let earlier = self.readers_of(roots, asof, Some(ask), &mut out, &mut readers, &mut then)?;
+        let now = above(&readers, out.here.iter());
+        // Those that read one that may read as of an earlier instant, and such ones themselves: what they reach is not known.
+        then.extend(above(&readers, then.iter()));
         if earlier && ask.elsewhere.is_some() {
             readers.clear();
-            self.readers_of(roots, asof, None, &mut out, &mut readers)?;
+            self.readers_of(roots, asof, None, &mut out, &mut readers, &mut HashSet::new())?;
             let here = |name: &str| name.split('/').next() == Some(self.host.as_str());
             let names = roots.iter().map(|(root, _)| root.function_name()).chain(readers.keys().cloned());
             out.here.extend(names.filter(|n| !here(n)));
         }
-        let mut below = HashSet::new();
-        let mut rise: Vec<&String> = readers.keys().filter(|n| out.here.contains(*n)).collect();
-        while let Some(name) = rise.pop() {
-            for reader in readers.get(name).into_iter().flatten() {
-                if below.insert(reader.clone()) {
-                    rise.push(reader);
-                }
-            }
+        let below = above(&readers, out.here.iter());
+        if let Some(other) = ask.elsewhere {
+            out.theirs_then = below.iter().filter(|name| other.theirs(name)).cloned().collect();
+            let known = |name: &&String| now.contains(*name) || then.contains(*name);
+            out.theirs = out.theirs_then.iter().filter(known).cloned().collect();
         }
         out.below = Arc::new(below);
         Ok(out)
     }
 
     /// Puts in `readers`, for each function name that can be reached from `roots` as of `asof`, the names that read it; and
-    /// gives whether a cell may be read as of an earlier instant. With `ask`, a function of which another mesh says it as of
-    /// `asof` is noted in `out`, and what it reads is left out.
+    /// gives whether a cell may be read as of an earlier instant, and in `then` the names whose body may read one so. With
+    /// `ask`, a function of which another mesh says it as of `asof` is noted in `out`, and what it reads is left out.
     fn readers_of(
         &self,
         roots: &[(Cell, String)],
@@ -516,6 +549,7 @@ impl Engine {
         ask: Option<&ChecksRequest<'_>>,
         out: &mut Functions,
         readers: &mut HashMap<String, Vec<String>>,
+        then: &mut HashSet<String>,
     ) -> Result<bool, EngineError> {
         let mut earlier = roots.iter().any(|(_, at)| at != asof);
         let mut looked: HashSet<(String, String)> = HashSet::new();
@@ -533,7 +567,10 @@ impl Engine {
             }
             let Some(desc) = self.descriptor_of(&hash)?.filter(|d| d.lang != STORED) else { continue };
             // A formula reads so by `asof(c, T)` (SPEC 15.7); how another language does is not known here.
-            earlier |= desc.lang != "formula" || desc.body.to_ascii_lowercase().contains("asof");
+            if desc.lang != "formula" || desc.body.to_ascii_lowercase().contains("asof") {
+                earlier = true;
+                then.insert(name.clone());
+            }
             for input in &desc.inputs {
                 readers.entry(input.clone()).or_default().push(name.clone());
                 if names.insert(input.clone()) {
@@ -575,7 +612,7 @@ impl Engine {
             }
             let (id, cell, at) = (way.nodes[n].id.clone(), way.nodes[n].cell.clone(), way.nodes[n].at.clone());
             let name = cell.function_name();
-            let Some(there) = functions.said_elsewhere(&name, &cell.fn_hash, &at, ask) else {
+            let Some(there) = functions.said_elsewhere(&name, &cell.fn_hash, &at, at == way.asof, ask) else {
                 way.waiting.push(n);
                 continue;
             };

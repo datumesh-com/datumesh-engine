@@ -510,6 +510,7 @@ pub fn datumesh_engine::SystemClock::now(&self) -> alloc::string::String
 pub trait datumesh_engine::Elsewhere
 pub fn datumesh_engine::Elsewhere::checks(&self, &datumesh_core::model::Cell, &str) -> core::option::Option<datumesh_core::checks::Checks>
 pub fn datumesh_engine::Elsewhere::says(&self, &str, &str, &str) -> bool
+pub fn datumesh_engine::Elsewhere::theirs(&self, &str) -> bool
 pub trait datumesh_engine::Inputs
 pub fn datumesh_engine::Inputs::asof(&mut self) -> alloc::string::String
 pub fn datumesh_engine::Inputs::asof_compare(&mut self, &str) -> core::result::Result<core::cmp::Ordering, datumesh_engine::EvalError>

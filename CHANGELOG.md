@@ -18,7 +18,8 @@ the figure by the function of between, as long as it was in memory; a new proces
 answer (`datumesh_core::Checks`): those that classes name (`checked_by`) for its cell and for every cell its evaluation reads as of that
 instant, each once. `figure` is a cell, or a scenario's answer, whose checks are worked out with the overrides in place and from
 what the scenario had evaluated, or the cells that a calculation read (`Figure`). `reader` says which check cells this reader may receive, `limit` how many cells are looked at.
-`checks_for` takes the same with an arrival, and with who is asked for other meshes' cells (`ChecksRequest`, `Elsewhere`). A figure
+`checks_for` takes the same with an arrival, and with who is asked for other meshes' cells (`ChecksRequest`, `Elsewhere`); of another
+mesh's cells the topmost on the way is asked for there, once, when a check may be below it. A figure
 without a value has none and is the error a scenario gives. No receipt, fuel or stored row of a figure changes because its checks were asked; the checks'
 own answers are kept as any. A figure whose functions reach no check costs one statement and no look at a cell. `Runtime::catches` (provided, `true`):
 whether a body may catch a fault. Requires the next datumesh-core.

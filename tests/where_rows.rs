@@ -17,7 +17,7 @@ mod where_support;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use datumesh_core::{Arg, CellRef, Manifest, Resolver};
+use datumesh_core::{Arg, CellRef, ErrorCode, Manifest, Resolver};
 use datumesh_engine::{Clock, EngineError, EvalError, ManifestPolicy, Outcome, Overrides};
 use datumesh_store::{PgStore, PoolOptions};
 use where_support::*;
@@ -536,10 +536,11 @@ fn case_14_an_amount_that_is_not_read_does_not_count() {
 }
 
 /// A read with a range: a listed key outside it is left out, not a missing amount (15.13), and a row outside a ranged
-/// `where` is no row.
+/// `where` is no row. The runtime leaves the key out; the engine refuses one that is outside the read.
 #[test]
 fn a_key_outside_the_range_of_the_read_is_left_out() {
     const RANGED: &str = "calc.example.net/ranged";
+    const UNFILTERED: &str = "calc.example.net/unfiltered";
     for first in 0..3 {
         let mut w = world();
         w.native_fn(RANGED, &[DATE, AMOUNT], &[("day", number_arg())], |c, i, _| {
@@ -547,9 +548,16 @@ fn a_key_outside_the_range_of_the_read_is_left_out() {
             let low = || range(num("1"), num("5"));
             let within = i.read_where(DATE, &pattern(&[("id", low())]), &day)?.len() as i128;
             let rows = where_rows(i, DATE, &day)?;
-            let keys = ids_set(rows.iter().map(|m| m.args["id"].scalar().unwrap().clone()));
+            let ids = rows.iter().map(|m| m.args["id"].scalar().unwrap().clone());
+            let keys = ids_set(ids.filter(|id| (1..=5).contains(&int(id))));
             let ms = i.read_slice_at_keys(AMOUNT, &pattern(&[("id", low()), ("no", open())]), &keys)?;
             Ok(num(&(1000 * within + int(&total(&ms))).to_string()))
+        });
+        w.native_fn(UNFILTERED, &[DATE, AMOUNT], &[("day", number_arg())], |c, i, _| {
+            let rows = where_rows(i, DATE, c.args["day"].scalar().unwrap())?;
+            let keys = ids_set(rows.iter().map(|m| m.args["id"].scalar().unwrap().clone()));
+            let within = pattern(&[("id", range(num("1"), num("5"))), ("no", open())]);
+            Ok(total(&i.read_slice_at_keys(AMOUNT, &within, &keys)?))
         });
         let mut h = Home::on(w, first);
         let cell = h.day_ref(RANGED, 1);
@@ -557,6 +565,12 @@ fn a_key_outside_the_range_of_the_read_is_left_out() {
         // Row 10 is outside [1 .. 5] as a number, though its text begins as one inside; it has no amount at all.
         h.date(10, Some(1), &t(1, 0));
         h.say(&cell, None, &Got::Value(1005), "one row within");
+        for (who, e) in h.engines() {
+            match e.get(&h.day_ref(UNFILTERED, 1), None) {
+                Err(EngineError::Invalid(err)) => assert_eq!(err.code(), ErrorCode::Slice, "{who}: {err}"),
+                other => panic!("{who}: a key outside the range of the read: {other:?}"),
+            }
+        }
         h.row(5, 1, 7, &t(5, 0));
         h.say(&cell, None, &Got::Value(2012), "the edge is within");
         h.row(6, 1, 100, &t(6, 0));

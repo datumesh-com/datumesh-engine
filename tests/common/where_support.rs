@@ -487,9 +487,9 @@ impl Home {
     /// change by early cutoff and each receipt has the times its rows and departures give.
     pub fn untouched(&self) -> Home {
         let mut h = Home::new(self.first);
-        for ((f, id, no), vs) in &self.truth.0 {
+        for (&(f, id, no), vs) in &self.truth.0 {
             for v in vs {
-                h.quiet(*f, *id, *no, v.v, &v.tx, &v.asof, &v.licence);
+                h.quiet(f, id, no, v.v, &v.tx, &v.asof, &v.licence);
             }
         }
         h.clock(&self.now);

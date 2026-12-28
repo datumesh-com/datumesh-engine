@@ -12,9 +12,10 @@
 //! at A whatever the name means; `mixed` = 100000 * that pinned read + mid(1), both in one body; `rows` = the sum of the
 //! recorded r(n: *) and `uprows` = rows, which read no name of a worked-out function.
 //!
-//! The second fault, found by seed 22 of the walk, needs no binding: a question as of a past time wrote with the figure a
-//! check that claimed too much, and the next question as of now, by an engine that starts from the store, believed it. Its
-//! short histories are the tests p1 to p4; p0 is the first fault by hand.
+//! Every engine here is built with `store_past_reads(false)`, as the mesh and the `datumesh` program build theirs, so that what
+//! fails is this fault and not the known one of the other setting (CHANGELOG, 0.8.3), where a question as of a past time
+//! leaves a check that claims too much. With this setting such a question stores no figure and harms no later one: p1 to p4 say
+//! that, and hold before the repair as after it; p0 is the fault of this file by hand.
 //!
 //! The engine is told as the mesh tells it: `stored_version_added` for a version; for a binding there is no call, and before a
 //! question the order number it may trust its memory to (`memo_known_through`), or nothing at all: both ways are run. The clock
@@ -27,7 +28,7 @@ use std::sync::Arc;
 
 use common::*;
 use datumesh_core::{Cell, CellRef, Scalar};
-use datumesh_engine::{Answer, Budget, Engine, EvalError, Inputs};
+use datumesh_engine::{Answer, Budget, Engine, EngineBuilder, EvalError, Inputs};
 
 const FIGURES: [&str; 6] = ["top", "up", "list", "listup", "pin", "mixed"];
 const EXT: &str = r#"{"extent":["1","2","3"],"type":"number","unit":"1","valid":false}"#;
@@ -129,10 +130,15 @@ fn whole(i: &mut dyn Inputs, mid: &str) -> Result<Scalar, EvalError> {
     Ok(sum(ms.iter().map(|m| &m.input.value)))
 }
 
+/// An engine of the world, told of every version, that stores no figure it reads as of a past time, as the mesh's.
+fn engine(w: &World, tweak: impl FnOnce(EngineBuilder) -> EngineBuilder) -> Arc<Engine> {
+    w.engine_with(|b| tweak(b.store_past_reads(false)))
+}
+
 impl Home {
     fn new(horizon: bool) -> Home {
         let w = World::new();
-        let (long, bare) = (w.engine(), w.engine_with(|b| b.memo_capacity(0)));
+        let (long, bare) = (engine(&w, |b| b), engine(&w, |b| b.memo_capacity(0)));
         Home { w, long, bare, horizon, now: 0, cases: 0, wrong: Vec::new() }
     }
 
@@ -249,7 +255,7 @@ impl Home {
 
     /// An engine that knows nothing but the store.
     fn ask_fresh(&mut self, c: &Case, f: &str, s: Option<usize>, how: &str) {
-        let e = self.w.engine();
+        let e = engine(&self.w, |b| b);
         self.ask_one("a fresh engine", &e, c, f, s, how);
     }
 
@@ -258,7 +264,7 @@ impl Home {
         let mut all = [
             ("the long-lived engine", self.long.clone()),
             ("the engine with memory 0", self.bare.clone()),
-            ("a fresh engine", self.w.engine()),
+            ("a fresh engine", engine(&self.w, |b| b)),
         ];
         all.rotate_left(first % 3);
         for (who, e) in all {

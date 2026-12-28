@@ -319,3 +319,7 @@ required-features = ["native-test"]
 [[test]]
 name = "marks_by_an_older_writer"
 required-features = ["native-test"]
+
+[[test]]
+name = "rebound_in_memory"
+required-features = ["native-test"]

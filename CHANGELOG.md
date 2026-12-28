@@ -77,7 +77,7 @@ change was written under. **Answers of released versions change:**
   refused, whatever their values.
 
 As before: `versions(c, ..)` gives what is recorded (with the value of an overridden cell), a list of worked-out figures keeps its
-declared members, and a given value of a worked-out cell is that cell's alone. Provisional: `ScenarioAnswer::new_cells` names the cells
+declared members, and a given value of a worked-out cell is that cell's alone. Provisional: `ScenarioAnswer::not_recorded` names the cells
 given a value that are not recorded; `Engine::override_conflict` (`OverrideConflict`) says which cell two overrides contradict each other
 about; `Engine::whatif_list` gives a list of cells as a scenario leaves it. A scenario asks for each name it reaches what the name ever
 meant (`Store::bound_functions`), so a figure read by its hash or as of an earlier time is worked out anew when the change reaches it.

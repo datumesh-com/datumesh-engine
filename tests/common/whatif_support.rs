@@ -347,8 +347,8 @@ pub fn call(c: &Cell) -> String {
 }
 
 /// The cells an answer names as new, all of them, by their calls.
-pub fn new_cells(a: &ScenarioAnswer) -> Vec<String> {
-    a.new_cells.iter().map(call).collect()
+pub fn not_recorded(a: &ScenarioAnswer) -> Vec<String> {
+    a.not_recorded.iter().map(call).collect()
 }
 
 // ---- what an engine said -----------------------------------------------------------------------------------------------------

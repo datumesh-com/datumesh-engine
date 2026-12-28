@@ -131,7 +131,7 @@ pub struct ScenarioAnswer {
     /// The cells of recorded functions to which the scenario gives a value and that have none recorded as of the asof, each
     /// once, in the order the overrides were given and the cells in each of them, a solve's `vary` last: they were counted
     /// in every list they belong to, so a mistyped key is seen here. Provisional.
-    pub new_cells: Vec<Cell>,
+    pub not_recorded: Vec<Cell>,
     /// What its evaluation found, so that its checks ([`Engine::checks`]) evaluate nothing twice.
     pub(crate) evaluated: Kept,
 }
@@ -386,8 +386,8 @@ struct Built {
     scope: Scope,
     /// As the answer lists them.
     list: Vec<ScenarioOverride>,
-    /// See [`ScenarioAnswer::new_cells`].
-    new_cells: Vec<Cell>,
+    /// See [`ScenarioAnswer::not_recorded`].
+    not_recorded: Vec<Cell>,
 }
 
 fn refused(code: &str) -> EngineError {
@@ -471,7 +471,7 @@ impl Engine {
     ///
     /// The answer is the one the cell would have if the change were recorded: a cell given a value answers it and is in every
     /// list it belongs to, one removed holds none and is in no list, whichever list the change was written under.
-    /// [`new_cells`](ScenarioAnswer::new_cells) names those given a value that are not recorded. Past versions
+    /// [`not_recorded`](ScenarioAnswer::not_recorded) names those given a value that are not recorded. Past versions
     /// (`versions(c, ..)`) stay as recorded, but for the value of an overridden cell. A cell that does not depend on the
     /// overrides answers from the memo and the store as [`get`](Engine::get) would; a dependent cell is evaluated in the
     /// request's scope.
@@ -504,7 +504,7 @@ impl Engine {
         };
         let target = cell.resolve(&fn_hash).map_err(EngineError::Invalid)?;
         check_args(&target, &desc).map_err(EngineError::Invalid)?;
-        let Built { scope, list, new_cells } = self.build_scope(overrides, solve.map(|s| &s.vary), &a)?;
+        let Built { scope, list, not_recorded } = self.build_scope(overrides, solve.map(|s| &s.vary), &a)?;
         let scope = Arc::new(scope);
         // One budget for the whole request: a solve's iterations share its fuel.
         let budget = Budget::with_work(self.fuel, self.work_limit);
@@ -516,7 +516,7 @@ impl Engine {
             }
             Some(s) => self.solve(s, &target, &desc, &a, &now, &scope, &budget)?,
         };
-        Ok(ScenarioAnswer { cell: target, ty, value, asof: a, overrides: list, solved, new_cells, evaluated })
+        Ok(ScenarioAnswer { cell: target, ty, value, asof: a, overrides: list, solved, not_recorded, evaluated })
     }
 
     /// The values of several `cells` as of one `asof` (else now), under one set of `overrides`: the scenario of each, as
@@ -542,7 +542,7 @@ impl Engine {
         if overrides.len() > MAX_OVERRIDES {
             return Err(EngineError::Override("E_CANON_LIMIT".into()));
         }
-        let Built { scope, list, new_cells } = self.build_scope(overrides, None, &a)?;
+        let Built { scope, list, not_recorded } = self.build_scope(overrides, None, &a)?;
         let mut req = Req::scoped(self, &a, &now, Arc::new(scope), &Budget::with_work(self.fuel, self.work_limit));
         let mut ask = |cell: &CellRef| -> Result<ScenarioAnswer, EngineError> {
             if cell.asof.is_some() {
@@ -558,9 +558,9 @@ impl Engine {
             req.renew_budget();
             let value = scoped_value(&mut req, &target, &desc)?;
             let ty = desc.signature.returns.ty;
-            let (asof, overrides, new_cells) = (a.clone(), list.clone(), new_cells.clone());
+            let (asof, overrides, not_recorded) = (a.clone(), list.clone(), not_recorded.clone());
             let evaluated = Kept::default();
-            Ok(ScenarioAnswer { cell: target, ty, value, asof, overrides, solved: None, new_cells, evaluated })
+            Ok(ScenarioAnswer { cell: target, ty, value, asof, overrides, solved: None, not_recorded, evaluated })
         };
         let mut answers: Vec<_> = cells.iter().map(&mut ask).collect();
         for (cell, answer) in cells.iter().zip(&mut answers) {
@@ -727,7 +727,7 @@ impl Engine {
         if let Some(c) = conflict(&reads, vary.as_ref().map(|(c, _)| c)) {
             return Err(refused(c.code));
         }
-        let (mut changes, mut list, mut new_cells) = (Changes::default(), Vec::new(), Vec::new());
+        let (mut changes, mut list, mut not_recorded) = (Changes::default(), Vec::new(), Vec::new());
         // Whether a cell of a recorded function has a value as of the asof.
         let has_value = |id: &str| -> Result<bool, EngineError> {
             let v = self.store.stored_asof(id, asof).map_err(|e| StoreError::new("stored_asof", e))?;
@@ -739,7 +739,7 @@ impl Engine {
                     let id = cell.id();
                     let held = changes.cells.contains_key(&id);
                     if recorded && !held && !has_value(&id)? {
-                        new_cells.push(cell.clone());
+                        not_recorded.push(cell.clone());
                     }
                     if !held {
                         changes.put(id, cell.clone(), Some(value.clone()));
@@ -760,7 +760,7 @@ impl Engine {
                         let id = cell.id();
                         if !changes.cells.contains_key(&id) {
                             if !stored.contains(&id) {
-                                new_cells.push(cell.clone());
+                                not_recorded.push(cell.clone());
                             }
                             changes.put(id, cell.clone(), Some(value.clone()));
                         }
@@ -787,12 +787,12 @@ impl Engine {
         if let Some((cell, desc)) = vary {
             let id = cell.id();
             if desc.lang == STORED && !changes.cells.contains_key(&id) && !has_value(&id)? {
-                new_cells.push(cell);
+                not_recorded.push(cell);
             }
         }
         list.sort_by_cached_key(ScenarioOverride::id);
         let scope = Scope { changes: Arc::new(changes), ..Scope::default() };
-        Ok(Built { scope, list, new_cells })
+        Ok(Built { scope, list, not_recorded })
     }
 
     /// The value of `target` in `scope` as of `asof`: the override's value when it is

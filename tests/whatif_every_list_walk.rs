@@ -350,7 +350,7 @@ struct Met {
     moved: usize,
     no_value: usize,
     stops: usize,
-    new_cells: usize,
+    not_recorded: usize,
     removed: usize,
     refused: usize,
 }
@@ -382,7 +382,7 @@ fn walk(seed: u64, world: usize, met: &mut Met) {
             met.stops += usize::from(matches!(want, Said::Stop { .. }));
         }
         let new = new_in(&books, &change);
-        met.new_cells += new.len();
+        met.not_recorded += new.len();
         met.removed += says.values().filter(|v| v.is_none()).count();
 
         // The scenario.
@@ -421,7 +421,7 @@ fn walk(seed: u64, world: usize, met: &mut Met) {
                         fail(*i, &format!("{who}, {}", if alone { "alone" } else { "together" }), got);
                     }
                     if let Ok(a) = a {
-                        assert_eq!(new_cells(a), new, "{place}: {who}: the new cells of {change:?}");
+                        assert_eq!(not_recorded(a), new, "{place}: {who}: the new cells of {change:?}");
                     }
                 }
             }
@@ -467,7 +467,7 @@ fn run(seed: u64) {
     // Of 96 figures in a world.
     assert!(met.moved >= 20 * worlds, "the changes move too little: {met:?}");
     assert!(met.no_value >= worlds && met.stops >= 1, "no figure without a value, or none that stops: {met:?}");
-    assert!(met.new_cells >= 10 * worlds && met.removed >= 10 * worlds, "too few cells come or go: {met:?}");
+    assert!(met.not_recorded >= 10 * worlds && met.removed >= 10 * worlds, "too few cells come or go: {met:?}");
     assert!(met.refused >= 1, "no contradiction was tried: {met:?}");
 }
 

@@ -68,7 +68,7 @@ fn scenarios(l: &Ledger, e: &Engine, change: &[Put], want: &[(Fig, Said)], what:
         let a = e.whatif(&f.cellref(&l.w), None, &o, None);
         assert_eq!(&scenario(&a), said, "{what}: {f}, alone");
         if let Ok(a) = &a {
-            assert_eq!(new_cells(a), new, "{what}: {f}: the cells that are new");
+            assert_eq!(not_recorded(a), new, "{what}: {f}: the cells that are new");
         }
     }
     for turned in [false, true] {
@@ -82,7 +82,7 @@ fn scenarios(l: &Ledger, e: &Engine, change: &[Put], want: &[(Fig, Said)], what:
         for ((f, said), a) in order.into_iter().zip(&answers) {
             assert_eq!(&scenario(a), said, "{what}: {f}, together with the others (turned: {turned})");
             if let Ok(a) = a {
-                assert_eq!(new_cells(a), new, "{what}: {f}, together: the cells that are new");
+                assert_eq!(not_recorded(a), new, "{what}: {f}, together: the cells that are new");
             }
         }
     }
@@ -352,7 +352,7 @@ fn the_answer_names_the_new_cells_in_the_order_written() {
     // Whatever the figure reads: also one that reads none of them.
     for f in [fig(ALL, &[]), fig(COUNT, &[1])] {
         let a = l.engine().whatif(&f.cellref(&l.w), None, &o, None).unwrap();
-        assert_eq!(new_cells(&a), want, "{f}");
+        assert_eq!(not_recorded(&a), want, "{f}");
     }
     assert_eq!(want[0], "rates.example.org/amount(account: 1300, day: 5, n: 5)", "the canonical call");
 }
@@ -369,18 +369,18 @@ fn a_cell_is_new_as_of_the_instant_of_the_scenario() {
     for (asof, new) in [(&was, true), (&there, false), (&gone, true)] {
         let a = e.whatif(&cell, Some(asof), &o, None).unwrap();
         assert_eq!(int(&a.value), 150, "as of {asof}");
-        assert_eq!(!new_cells(&a).is_empty(), new, "as of {asof}: {:?}", new_cells(&a));
+        assert_eq!(!not_recorded(&a).is_empty(), new, "as of {asof}: {:?}", not_recorded(&a));
     }
     // The list of worked-out figures keeps the members its definition gives it, and has the value given.
     let twice = l.w.cellref(TWICE, &[("day", num("1"))]);
     let a = e.whatif(&fig(TWICE_ALL, &[]).cellref(&l.w), None, &Overrides::new().value(twice, num("1000")), None);
     let a = a.unwrap();
     assert_eq!(int(&a.value), 1010);
-    assert_eq!(new_cells(&a), Vec::<String>::new());
+    assert_eq!(not_recorded(&a), Vec::<String>::new());
     // Nothing given, nothing new.
     let none = removed(of_day(1), &[r1()]);
     let a = e.whatif(&cell, None, &overrides(&l.w, &[none]), None).unwrap();
-    assert_eq!((int(&a.value), new_cells(&a)), (10, vec![]));
+    assert_eq!((int(&a.value), not_recorded(&a)), (10, vec![]));
 }
 
 /// The two calls for a caller that lists cells itself: a list of recorded cells as the change leaves it, and which cell a refusal
@@ -442,7 +442,7 @@ fn solve_varies_a_cell_that_is_not_recorded() {
         assert_eq!(int(&a.value), want, "{f}");
         let (cell, found) = a.solved.clone().unwrap();
         assert_eq!((cell, int(&found)), (r4().cell(&l.w), 40), "{f}");
-        assert_eq!(new_cells(&a), [other.to_string(), r4().to_string()], "{f}: the varied cell last");
+        assert_eq!(not_recorded(&a), [other.to_string(), r4().to_string()], "{f}: the varied cell last");
     }
     // Recorded, removed and varied; and left out of the member set of a list it belongs to.
     let r1_varied = Solve::new(r1().cellref(&l.w), of(fig(DAY, &[1])), num("50"), num("0"), num("80"));

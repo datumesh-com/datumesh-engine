@@ -314,7 +314,7 @@ fn p2_a_way_over_data_under_the_closed_licence_is_refused() {
 }
 
 /// 3. The way moves to one that needs no closed permission: a new receipt under the licence the rule gives now. A licence that was never
-/// declared is refused as ever.
+///    declared is refused as ever.
 #[test]
 fn p3_a_way_that_does_not_need_the_closed_permission_follows_the_rule() {
     for (way, want) in [("4", given(R2)), ("5", "refused, not_declared, for top".to_string()), ("6", given(OPEN))] {
@@ -362,7 +362,7 @@ fn p5_a_row_more_that_adds_nothing_is_refused() {
 }
 
 /// 6. An input recorded again with the value it had, on the same way: the open one, or the restricted one. The inputs are others (their
-/// receipts), the value is equal: read here as a change of the inputs, so refused.
+///    receipts), the value is equal: read here as a change of the inputs, so refused.
 #[test]
 fn p6_an_input_recorded_again_with_its_value_is_a_change_of_the_inputs() {
     for (f, v) in [(A, "1"), (R, "10")] {
@@ -379,7 +379,7 @@ fn p6_an_input_recorded_again_with_its_value_is_a_change_of_the_inputs() {
 }
 
 /// 7. The way moved while the entry was open, and the figure was proved over it then: what was stated while it was allowed stands after
-/// the close, although the receipt names the inputs of the first way. The next move is refused.
+///    the close, although the receipt names the inputs of the first way. The next move is refused.
 #[test]
 fn p7_a_figure_proved_over_its_new_way_before_the_close_stays() {
     each(|h| {

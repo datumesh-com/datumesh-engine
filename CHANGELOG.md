@@ -4,6 +4,15 @@ All notable changes to `datumesh-engine`.
 
 ## Unreleased
 
+**Checks beside a figure** (provisional; SPEC 16.10): `Engine::checks(figure, asof, reader, limit)` says what the checks on a figure's way
+answer (`datumesh_core::Checks`): those that classes name (`checked_by`) for its cell and for every cell its evaluation reads as of that
+instant, each once. `figure` is a cell, or a scenario's answer, whose checks are worked out with the overrides in place and from
+what the scenario had evaluated, or the cells that a calculation read (`Figure`). `reader` says which check cells this reader may receive, `limit` how many cells are looked at.
+`checks_for` takes the same with an arrival, and with who is asked for other meshes' cells (`ChecksRequest`, `Elsewhere`). A figure
+without a value has none and is the error a scenario gives. No receipt, fuel or stored row of a figure changes because its checks were asked; the checks'
+own answers are kept as any. A figure whose functions reach no check costs one statement and no look at a cell. `Runtime::catches` (provided, `true`):
+whether a body may catch a fault. Requires the next datumesh-core.
+
 **The rows whose value is this** (provisional; SPEC 15.13). `Inputs::read_where(fn, pattern, value)` gives the members of a slice of a
 stored function whose value is `value`; the figure rests on those rows and on what left them, and on no others. `Inputs::read_slice_at_keys(fn,
 pattern, keys)` (`KeySet`) reads another stored function only at the keys of such rows. Both are provided methods, `EvalError::Runtime` by default:

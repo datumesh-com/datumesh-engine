@@ -162,6 +162,15 @@
 //! not end the read: the members after it are evaluated and charged, and the slice is `E_FORMULA_ABSENT` only when none
 //! of them stopped.
 //!
+//! # Checks beside a figure (provisional)
+//!
+//! [`Engine::checks`] says what the checks on a figure's way answer (SPEC 16.10): those that the classes name (`checked_by`)
+//! for the figure's cell and for every cell its evaluation reads, at any depth, as of its instant. It is asked apart, and
+//! nothing of the figure changes for it: not its receipt, its fuel or what is stored; the checks' own answers are kept as
+//! any answer is. Which functions have a check at all is looked at first, so a figure that can reach none costs a statement
+//! and the names of its functions. The way is taken from what each answer rests on now, not from what its receipt cites; where
+//! an answer does not say it (a caught fault, a cell without a value), its body is run once more, unsigned.
+//!
 //! # Suspension
 //!
 //! A request that must sign a receipt under a suspended mesh namespace (SPEC 9.9) fails with
@@ -368,6 +377,7 @@
 mod acceptance;
 mod cache;
 mod check;
+mod checks;
 mod clock;
 mod engine;
 mod error;
@@ -384,6 +394,7 @@ mod unstored;
 mod whatif;
 
 pub use acceptance::LOCAL_DERIVATION_LICENCE;
+pub use checks::{ChecksRequest, Elsewhere, Figure};
 pub use clock::{Clock, SystemClock};
 /// The keys a runtime reads a slice at ([`Inputs::read_slice_at_keys`]). Provisional.
 pub use datumesh_store::KeySet;

@@ -163,6 +163,14 @@ pub(crate) fn versions_slice(cell: &Cell, from: &str, to: &str) -> Result<Slice,
     ]))
 }
 
+/// The cell whose versions the slice object is over; none for any other.
+pub(crate) fn versions_cell(slice: &Slice) -> Option<Cell> {
+    if !slice.is_version_slice() {
+        return None;
+    }
+    Cell::from_value(slice.to_value().get("cell")?).ok()
+}
+
 /// What a slice object (a manifest's) is over: back from its JSON form.
 pub(crate) fn spec_of(slice: &Slice) -> Option<Spec> {
     let v = slice.to_value();

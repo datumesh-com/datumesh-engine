@@ -30,7 +30,7 @@ use crate::memo::{Entry, Watch};
 use crate::runtime::{Budget, FnBinding, Input, Inputs, Member, Pattern, ReceiptTerms, SlicePattern};
 use crate::sign::receipt_json;
 use crate::size::{args as args_bytes, text};
-use crate::slice::{cells_slice, extent_cells, holds, spec_of, versions_slice, Given, Spec};
+use crate::slice::{cells_slice, extent_cells, holds, spec_of, versions_cell, versions_slice, Given, Spec};
 use crate::whatif::{scoped_hash, ListMissed, Scope};
 
 /// The earliest instant: the asof and tx of a computed receipt with no inputs.
@@ -94,6 +94,9 @@ pub(crate) struct Ans {
     /// For a computed answer under a licence that is not open: the latest validation of the key documents of the
     /// publishers whose declarations allowed it, its inputs' included (see [`Req::judged`]).
     pub(crate) judged: Option<String>,
+    /// Whether `inputs` name every cell the value was worked out from: not for a version held by its lineage check
+    /// alone, nor when a fault was caught on the way (see [`Req::way`]).
+    pub(crate) listed: bool,
 }
 
 /// The lineage of an answer (CONTRACT-freshness-walk section 2): the stored functions it read and the
@@ -427,6 +430,23 @@ impl Rd {
     }
 }
 
+/// What the evaluation of a cell reads, on its way ([`Req::way`]).
+#[derive(Clone, Debug)]
+pub(crate) enum Passed {
+    /// A cell, as of the evaluation's asof or of `at`, one without a value included. `pinned`: by its hash (`super`).
+    Cell { id: String, cell: Cell, at: Option<String>, pinned: bool },
+    /// A list.
+    Slice(Arc<SliceRead>),
+}
+
+/// What a scenario's evaluation found, for its checks to go on from ([`Req::resume`]).
+pub(crate) struct Evaluated {
+    scope: Arc<Scope>,
+    issued: String,
+    done: HashMap<String, HashMap<String, Done>>,
+    slices: HashMap<(String, String), Arc<SliceRead>>,
+}
+
 struct Fresh {
     cell_id: String,
     tx: String,
@@ -587,6 +607,14 @@ pub(crate) struct Req<'e> {
     /// ([`also_computed`](crate::also_computed)): answered in this request once its cell is (see
     /// [`Req::run_companions`]). Since 0.8.1.
     companions: Vec<Pend>,
+    /// While the way of a figure is walked ([`Req::begin_walk`]), and only then: what the bodies run on it read, by asof
+    /// and cell id. The request then stores nothing.
+    ways: Option<HashMap<(String, String), Vec<Passed>>>,
+    /// The functions (by name) below which the walk looks for checks: of their cells the way is asked, so none is
+    /// answered from its lineage check alone, nor by a fault held in memory, which do not say what was read.
+    below: Arc<HashSet<String>>,
+    /// The cells that the last read of a list which failed had looked at, while a way is walked.
+    looked: Vec<(String, Cell)>,
 }
 
 /// How an input of a version compares as of the asof.
@@ -737,13 +765,175 @@ impl<'e> Req<'e> {
         self.proved.clear();
     }
 
+    /// Begins the walk of a figure's way (SPEC 16.10): until [`Req::end_walk`] the request stores nothing and moves no
+    /// check, and of the cells of the functions `below` it learns what they read. `budget` is the walk's.
+    pub(crate) fn begin_walk(&mut self, below: Arc<HashSet<String>>, budget: Budget) {
+        self.ways = Some(HashMap::new());
+        self.below = below;
+        self.budget = budget;
+    }
+
+    /// Ends the walk. What it signed is not stored, so no answer nor list that cites it stays: the request goes on as one
+    /// that has only looked up what is held.
+    pub(crate) fn end_walk(&mut self) {
+        self.ways = None;
+        self.below = Arc::new(HashSet::new());
+        let dropped: HashSet<String> = self.fresh.drain(..).map(|f| f.hash).collect();
+        self.forget_unwritten();
+        if dropped.is_empty() {
+            return;
+        }
+        let made = |a: &Ans| dropped.contains(&a.hash);
+        for answers in self.done.values_mut() {
+            answers.retain(|_, d| !matches!(&*d, Done::Value(a) if made(a)));
+        }
+        let cites = |s: &SliceRead| s.members.iter().any(|m| dropped.contains(&m.hash));
+        self.slices.retain(|_, s| !cites(s));
+        self.to_keep.retain(|(_, s)| !cites(s));
+        self.proved.clear();
+        self.learned.retain(|e| !matches!(e, Entry::Value(a) if made(a)));
+    }
+
+    /// Whether the walk asks for the way of `cell` ([`Req::below`]).
+    fn shows(&self, cell: &Cell) -> bool {
+        self.ways.is_some() && self.below.contains(&cell.function_name())
+    }
+
+    /// What the evaluation of the computed cell `cell` (its id `id`, its descriptor `desc`) reads as of `asof`, while a way
+    /// is walked; and whether its body said so in a run of now.
+    ///
+    /// An answer proved in this request, or held in memory, rests on the inputs it was last proved with, which are those of
+    /// today: a version kept because its value came out equal has there what it read then, not what its receipt cites. When
+    /// every input has the same value, the body reads the same cells. Where the answer does not say it (a fault was caught,
+    /// or there is no value), or with `again`, the body is run once more: nothing is signed for it.
+    pub(crate) fn way(
+        &mut self,
+        cell: &Cell,
+        id: &str,
+        desc: &Arc<FunctionDescriptor>,
+        asof: &str,
+        again: bool,
+    ) -> Result<(Vec<Passed>, bool), EngineError> {
+        let key = (asof.to_string(), id.to_string());
+        let run = |req: &mut Self| req.ways.as_mut().and_then(|w| w.remove(&key));
+        if let Some(passed) = run(self) {
+            return Ok((passed, true));
+        }
+        let done = self.ask(cell, desc, asof)?;
+        if let Some(passed) = run(self) {
+            return Ok((passed, true));
+        }
+        if let (Done::Value(a), false) = (&done, again) {
+            if a.listed {
+                let pins = self.eng.stopping(&cell.fn_hash, desc);
+                let passed = a.inputs.iter().map(|u| match u {
+                    Use::Cell { id, cell, at, .. } => {
+                        let pinned = at.is_none() && pins.pinned.contains(&cell.fn_hash);
+                        Passed::Cell { id: id.clone(), cell: cell.clone(), at: at.clone(), pinned }
+                    }
+                    Use::Slice(s) => Passed::Slice(s.clone()),
+                });
+                return Ok((passed.collect(), false));
+            }
+        }
+        if let Some(answers) = self.done.get_mut(asof) {
+            answers.remove(id);
+        }
+        let (cell, desc) = (cell.clone(), desc.clone());
+        let root = Pend { cell, id: id.to_string(), desc, asof: asof.to_string(), whole: false };
+        let ran = self.run_roots(vec![root], true);
+        // The answer is the one it had: the run was for what it read.
+        self.set_done(asof, id, done);
+        ran?;
+        Ok((run(self).unwrap_or_default(), true))
+    }
+
+    /// The cells of the list `s`, read as of `asof`, with their ids; of the versions of a cell, that cell.
+    pub(crate) fn listed_cells(&mut self, s: &Arc<SliceRead>, asof: &str) -> Result<Vec<(String, Cell)>, EngineError> {
+        if s.computed {
+            return Ok(s.member_ans.iter().map(|a| (a.id.clone(), a.cell.clone())).collect());
+        }
+        if let Some(cell) = versions_cell(&s.slice) {
+            return Ok(vec![(cell.id(), cell)]);
+        }
+        let mut s = s.clone();
+        // Found to stand by its row, no member was read.
+        if s.set.is_none() {
+            let (Some(desc), Some(spec)) = (self.eng.descriptor_of(&s.fn_hash)?, spec_of(&s.slice)) else {
+                return Ok(Vec::new());
+            };
+            let read = self.slice_at(&s.fn_name, s.slice.clone(), desc, spec, None, asof, false);
+            match read.map_err(|e| engine_error(e, &s.entry))? {
+                SliceOutcome::Ready(whole) => s = whole,
+                _ => return Ok(Vec::new()),
+            }
+        }
+        Ok(members_cells(&s.slice, &s.members))
+    }
+
+    /// Notes the members found of a list whose read failed, while a way is walked.
+    fn look_at(&mut self, slice: &Slice, members: &[MemberRec]) {
+        if self.ways.is_some() {
+            self.looked = members_cells(slice, members);
+        }
+    }
+
+    /// The answer of `cell` as of `asof`, from what is held or worked out.
+    pub(crate) fn ask(&mut self, cell: &Cell, desc: &Arc<FunctionDescriptor>, asof: &str) -> Result<Done, EngineError> {
+        let id = cell.id();
+        match self.lookup(cell, &id, desc.clone(), asof).map_err(|e| engine_error(e, &id))? {
+            Lookup::Ready(d) => Ok(d),
+            Lookup::Eval(desc) => {
+                let root = Pend { cell: cell.clone(), id: id.clone(), desc, asof: asof.to_string(), whole: false };
+                self.run_roots(vec![root], false)?;
+                self.done_at(asof, &id)
+                    .cloned()
+                    .ok_or_else(|| EngineError::Runtime { cell_id: id, message: "no answer".into() })
+            }
+        }
+    }
+
+    /// Whether the function `fn_name` means as of `at` is `fn_hash`.
+    pub(crate) fn means(&mut self, fn_name: &str, at: &str, fn_hash: &str) -> Result<bool, EngineError> {
+        self.resolves_to(fn_name, at, fn_hash).map_err(|e| engine_error(e, fn_name))
+    }
+
+    /// Gives the request `budget` for what it does next.
+    pub(crate) fn set_budget(&mut self, budget: Budget) {
+        self.budget = budget;
+    }
+
+    /// The hashes of the receipts it made and has not stored.
+    pub(crate) fn unwritten(&self) -> HashSet<String> {
+        self.fresh.iter().map(|f| f.hash.clone()).collect()
+    }
+
+    /// What a scenario's request found, for [`Req::resume`]; none for any other request.
+    pub(crate) fn into_evaluated(self) -> Option<Evaluated> {
+        Some(Evaluated { scope: self.scope?, issued: self.issued, done: self.done, slices: self.slices })
+    }
+
+    /// A request in the scope of a scenario that was evaluated as of `asof`, with all that was found.
+    pub(crate) fn resume(eng: &'e Engine, asof: &str, found: &Evaluated) -> Req<'e> {
+        let budget = Budget::with_work(eng.fuel, eng.work_limit);
+        let mut req = Req::scoped(eng, asof, &found.issued, found.scope.clone(), &budget);
+        req.done = found.done.clone();
+        req.slices = found.slices.clone();
+        req
+    }
+
     /// Drops what the request made beside its answers: a request set apart writes none of it.
     pub(crate) fn forget_made(&mut self) {
         self.fresh.clear();
+        self.forget_unwritten();
+        self.learned.clear();
+    }
+
+    /// Drops what the request had still to write or to answer, its receipts left out.
+    fn forget_unwritten(&mut self) {
         self.backfill.clear();
         self.moves.clear();
         self.slice_reads.clear();
-        self.learned.clear();
         self.companions.clear();
     }
 
@@ -789,6 +979,9 @@ impl<'e> Req<'e> {
             through: eng.memo_through(),
             from_memo: HashSet::new(),
             companions: Vec::new(),
+            ways: None,
+            below: Arc::new(HashSet::new()),
+            looked: Vec::new(),
         }
     }
 
@@ -936,6 +1129,7 @@ impl<'e> Req<'e> {
             memo: false,
             lin: None,
             judged: None,
+            listed: true,
         })
     }
 
@@ -1015,7 +1209,11 @@ impl<'e> Req<'e> {
         if self.dependent(cell, &desc)? {
             return Ok(Lookup::Eval(desc));
         }
-        let kept = if self.apart { None } else { self.memo_done(id, asof)? };
+        let kept = match self.apart {
+            true => None,
+            false if self.shows(cell) => self.memo_hit(id, asof)?.map(Done::Value),
+            false => self.memo_done(id, asof)?,
+        };
         if let Some(d) = kept {
             if let Done::Value(a) = &d {
                 self.from_memo.insert(a.hash.clone());
@@ -1137,6 +1335,7 @@ impl<'e> Req<'e> {
             memo: true,
             lin: Some(Lin { fns: BTreeSet::from([cell.fn_hash.clone()]), hosts: BTreeSet::from([host_of(&cell.ns)]) }),
             judged: None,
+            listed: true,
         });
         self.learned.push(Entry::Value(a.clone()));
         Ok(Done::Value(a))
@@ -1589,6 +1788,7 @@ impl<'e> Req<'e> {
             // An asof-dependent answer is not judged by a lineage check: its readers walk it.
             lin: if self.asof_dependent(f) { None } else { facts.lin },
             judged,
+            listed: true,
         })
     }
 
@@ -1639,7 +1839,7 @@ impl<'e> Req<'e> {
                 if self.asof_dependent(f) && cand.receipt.asof() != f.asof {
                     State::Eval { cand: None }
                 } else {
-                    if let Some(row) = &check {
+                    if let Some(row) = check.as_ref().filter(|_| !self.shows(&f.cell)) {
                         if let Some(a) = self.held_ans(f, &cand, row)? {
                             return Ok(Step::Done(Done::Value(a)));
                         }
@@ -1737,6 +1937,7 @@ impl<'e> Req<'e> {
             memo: false,
             lin: Some(lin),
             judged: None,
+            listed: false,
         })))
     }
 
@@ -1852,7 +2053,7 @@ impl<'e> Req<'e> {
         licences: &[String],
         dependent: bool,
     ) -> Result<bool, EngineError> {
-        if !self.current || self.scope.is_some() || self.apart {
+        if !self.current || self.scope.is_some() || self.apart || self.ways.is_some() {
             return Ok(false);
         }
         let Some(check) = Self::check_for(f, facts.lin.as_ref(), &facts.names, licences, dependent, false) else {
@@ -2438,9 +2639,14 @@ impl<'e> Req<'e> {
                 // is the answer.
                 let mut through = false;
                 let mut below = BTreeSet::new();
+                // What was looked at, for the walk of a way, when the read fails.
+                let mut looked = Vec::new();
                 for cell in cells {
                     let id = cell.id();
                     let found = self.lookup(&cell, &id, desc.clone(), asof)?;
+                    if self.ways.is_some() {
+                        looked.push((id.clone(), cell.clone()));
+                    }
                     if !self.lists_missed.is_empty() {
                         below.extend(self.lists_below(asof, &id).copied());
                     }
@@ -2473,9 +2679,11 @@ impl<'e> Req<'e> {
                     return Ok(SliceOutcome::Pending(pending));
                 }
                 if let Some(fa) = stopped {
+                    self.looked = looked;
                     return Ok(SliceOutcome::Stopped(fa, below));
                 }
                 if let Some(mut known) = absent {
+                    self.looked = looked;
                     // It rests on every member that was looked at to see that none stopped.
                     if through {
                         known = member_ans.iter().map(|a| a.lo.clone()).fold(known, String::max);
@@ -2619,6 +2827,7 @@ impl<'e> Req<'e> {
                     Spec::Cells { .. } | Spec::Valued { .. } => None,
                 };
                 if keys.as_ref().is_some_and(|k| lacks_member(k, &members)) {
+                    self.look_at(&slice, &members);
                     return Ok(SliceOutcome::NoMember(withdrawn_at, BTreeSet::new()));
                 }
                 lo = members
@@ -2740,6 +2949,7 @@ impl<'e> Req<'e> {
         let anew = self.scope.as_ref().is_some_and(|s| s.recalculated);
         let withdrawn = if anew { None } else { self.left_out(&slice, keys.as_deref(), asof)? };
         if keys.as_ref().is_some_and(|k| lacks_member(k, &members)) {
+            self.look_at(&slice, &members);
             return Ok(SliceOutcome::NoMember(withdrawn, self.lists_of(asof, &all)));
         }
         let mut hashes: Vec<String> = members.iter().map(|m| m.hash.clone()).collect();
@@ -3079,6 +3289,7 @@ impl<'e> Req<'e> {
         let mut budget = self.budget.share();
         let floor = std::mem::take(&mut f.floor);
         budget.begin_attempt(floor);
+        let passed = self.shows(&f.cell).then(Vec::new);
         let mut reader = Reader {
             budget: self.budget.share(),
             asof: f.asof.clone(),
@@ -3097,6 +3308,7 @@ impl<'e> Req<'e> {
             fault_deps: Vec::new(),
             unmemo: false,
             lists_missed: BTreeSet::new(),
+            passed,
         };
         let (result, also) =
             crate::runtime::collecting_also(|| rt.evaluate(&f.desc, &f.cell, &mut reader, &mut budget));
@@ -3114,6 +3326,7 @@ impl<'e> Req<'e> {
             fault_deps,
             unmemo,
             lists_missed,
+            passed,
             ..
         } = reader;
         if !lists_missed.is_empty() && !matches!(stop, Some(Stop::Pending(_))) {
@@ -3138,6 +3351,12 @@ impl<'e> Req<'e> {
         // Exhaustion wins over anything the runtime made of it.
         if budget.is_exhausted() {
             return Err(exhausted(&budget));
+        }
+        // The run went to its end, with a value or without: what it read is the cell's way.
+        if !matches!(stop, Some(Stop::Pending(_) | Stop::Fatal(_))) {
+            if let (Some(ways), Some(passed)) = (&mut self.ways, passed) {
+                ways.insert((f.asof.clone(), f.id.clone()), passed);
+            }
         }
         match stop {
             Some(Stop::Pending(list)) => {
@@ -3405,6 +3624,7 @@ impl<'e> Req<'e> {
                 memo,
                 lin: if how.dependent { None } else { facts.lin },
                 judged,
+                listed: how.memo,
             }));
         }
         // Licence inheritance (SPEC 8.5): the licence of the receipt to be issued now, or a
@@ -3436,6 +3656,7 @@ impl<'e> Req<'e> {
                 memo: false,
                 lin: if how.dependent { None } else { facts.lin },
                 judged,
+                listed: how.memo,
             }));
         }
         let summary = match &self.eng.summary {
@@ -3496,6 +3717,7 @@ impl<'e> Req<'e> {
             memo,
             lin: if how.dependent { None } else { facts.lin },
             judged,
+            listed: how.memo,
         }))
     }
 
@@ -3699,9 +3921,9 @@ impl<'e> Req<'e> {
     }
 
     /// Whether the request writes nothing but slice definitions: a read as of a past time when
-    /// the engine does not store those (`store_past_reads`), or a scenario.
+    /// the engine does not store those (`store_past_reads`), a scenario, or the walk of a figure's way.
     pub(crate) fn stores_nothing(&self) -> bool {
-        self.scope.is_some() || self.apart || (!self.current && !self.eng.store_past_reads)
+        self.scope.is_some() || self.apart || self.ways.is_some() || (!self.current && !self.eng.store_past_reads)
     }
 
     /// Before anything is stored (since 0.8.1, the stale read of 0.7.0): a new receipt that read a
@@ -3964,6 +4186,12 @@ fn keyed_reads(f: &Fresh) -> Vec<KeyedRead> {
     slices.iter().filter_map(at).collect()
 }
 
+/// The cells of `members`, those of the slice `slice` of a stored function, with their ids.
+fn members_cells(slice: &Slice, members: &[MemberRec]) -> Vec<(String, Cell)> {
+    let name = slice.function_name();
+    members.iter().map(|m| (m.id.clone(), cell_named(&name, slice.fn_hash().to_string(), &m.args))).collect()
+}
+
 /// Whether one of the keys has none of `members`.
 fn lacks_member(keys: &KeySet, members: &[MemberRec]) -> bool {
     let found: HashSet<Vec<Scalar>> = members.iter().filter_map(|m| keys.key_of(&m.args)).collect();
@@ -4137,6 +4365,8 @@ struct Reader<'r, 'e> {
     unmemo: bool,
     /// The lists read, here or below what was read, that the scenario does not reach (their places in [`Req::lists_missed`]).
     lists_missed: BTreeSet<usize>,
+    /// While a way is walked: what was read, that which gave no value included.
+    passed: Option<Vec<Passed>>,
 }
 
 impl Reader<'_, '_> {
@@ -4205,7 +4435,7 @@ impl Reader<'_, '_> {
         let when = at.unwrap_or(&self.asof).to_string();
         let (fn_hash, desc) = self.function(fn_name, &when, at)?;
         let cell = cell_named(fn_name, fn_hash, args);
-        self.cell_read(cell, desc, at)
+        self.cell_read(cell, desc, at, false)
     }
 
     /// A pinned read (SPEC 16.3 `super`): the cell of `fn_name` at `fn_hash`, with the
@@ -4216,13 +4446,19 @@ impl Reader<'_, '_> {
         self.declared(fn_name)?;
         let desc = self.descriptor_for(fn_hash)?;
         let cell = cell_named(fn_name, fn_hash.to_string(), args);
-        self.cell_read(cell, desc, None)
+        self.cell_read(cell, desc, None, true)
     }
 
     /// Reads `cell` (its descriptor `desc`) as of the evaluation's asof, or as of `at`: a value
     /// is an input, a fault is returned (and recorded), a cell with no value or one to evaluate
-    /// stops the run.
-    fn cell_read(&mut self, cell: Cell, desc: Arc<FunctionDescriptor>, at: Option<&str>) -> Result<Input, EvalError> {
+    /// stops the run. `pinned`: read by its hash.
+    fn cell_read(
+        &mut self,
+        cell: Cell,
+        desc: Arc<FunctionDescriptor>,
+        at: Option<&str>,
+        pinned: bool,
+    ) -> Result<Input, EvalError> {
         let when = at.unwrap_or(&self.asof).to_string();
         if let Some((k, _)) = cell.args.iter().find(|(_, a)| a.scalar().is_none()) {
             return Err(EvalError::InvalidInput(CoreError::new(
@@ -4235,6 +4471,9 @@ impl Reader<'_, '_> {
         let id = cell.id();
         if at.is_some() {
             self.at_read = true;
+        }
+        if let Some(passed) = &mut self.passed {
+            passed.push(Passed::Cell { id: id.clone(), cell: cell.clone(), at: at.map(str::to_string), pinned });
         }
         let found = self.req.lookup(&cell, &id, desc, &when)?;
         if !self.req.lists_missed.is_empty() {
@@ -4273,7 +4512,21 @@ impl Reader<'_, '_> {
         given: Option<&Given>,
     ) -> Result<Arc<SliceRead>, EvalError> {
         let asof = self.asof.clone();
-        match self.req.slice_at(fn_name, slice, desc, spec, given, &asof, true)? {
+        let outcome = self.req.slice_at(fn_name, slice, desc, spec, given, &asof, true)?;
+        if let Some(passed) = &mut self.passed {
+            match &outcome {
+                SliceOutcome::Ready(s) => passed.push(Passed::Slice(s.clone())),
+                SliceOutcome::Pending(_) => {}
+                // No list: the cells looked at, up to the one that made it fail.
+                _ => passed.extend(std::mem::take(&mut self.req.looked).into_iter().map(|(id, cell)| Passed::Cell {
+                    id,
+                    cell,
+                    at: None,
+                    pinned: false,
+                })),
+            }
+        }
+        match outcome {
             SliceOutcome::Ready(s) => {
                 // 1 + members, once the members are obtained.
                 self.budget.charge_shared(1 + s.members.len() as u64)?;

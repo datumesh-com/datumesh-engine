@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use datumesh_core::{
-    lexical, Cell, CellRef, Error as CoreError, ErrorCode, Evaluation, Fault, FunctionDescriptor, KeyDoc, Manifest,
-    Resolver, Scalar, SigningKey, Slice,
+    lexical, Cell, CellRef, ClassDescriptor, Error as CoreError, ErrorCode, Evaluation, Fault, FunctionDescriptor,
+    KeyDoc, Manifest, Resolver, Scalar, SigningKey, Slice,
 };
 use datumesh_store::Store;
 
@@ -312,6 +312,7 @@ impl EngineBuilder {
             receipts_parsed: AtomicU64::new(0),
             asof_dependent: Cache::new(DESCRIPTOR_CACHE),
             stopping: Cache::new(DESCRIPTOR_CACHE),
+            classes: Cache::new(DESCRIPTOR_CACHE),
             evaluator: Mutex::new(()),
         })
     }
@@ -357,6 +358,8 @@ pub struct Engine {
     pub(crate) asof_dependent: Cache<bool>,
     /// What each function's body says of stopping, by function hash: a pure function of the descriptor.
     stopping: Cache<Arc<Stopping>>,
+    /// Parsed class descriptors by class hash (immutable: content-addressed).
+    classes: Cache<Arc<ClassDescriptor>>,
     /// Evaluations run one at a time (single-flight); answers from the memo do not wait.
     pub(crate) evaluator: Mutex<()>,
 }
@@ -572,7 +575,7 @@ impl Engine {
     }
 
     /// The answer for a resolved cell as of `a`; `now` is the request's clock reading.
-    fn answer(&self, cell: &Cell, a: &str, now: &str, current: bool) -> Result<Answer, EngineError> {
+    pub(crate) fn answer(&self, cell: &Cell, a: &str, now: &str, current: bool) -> Result<Answer, EngineError> {
         let Some(desc) = self.descriptor_of(&cell.fn_hash)? else {
             return Ok(Answer::NOT_COVERED);
         };
@@ -761,6 +764,19 @@ impl Engine {
         let s = Arc::new(self.runtimes.get(&desc.lang).map(|rt| rt.stopping(desc)).unwrap_or_default());
         self.stopping.insert(fn_hash.to_string(), s.clone());
         s
+    }
+
+    /// The parsed class descriptor stored under `class_hash`, cached.
+    pub(crate) fn class_of(&self, class_hash: &str) -> Result<Option<Arc<ClassDescriptor>>, EngineError> {
+        if let Some(c) = self.classes.get(class_hash) {
+            return Ok(Some(c));
+        }
+        let Some(bytes) = self.store.class(class_hash).map_err(|e| StoreError::new("class", e))? else {
+            return Ok(None);
+        };
+        let c = Arc::new(ClassDescriptor::from_json(&bytes).map_err(EngineError::Invalid)?);
+        self.classes.insert(class_hash.to_string(), c.clone());
+        Ok(Some(c))
     }
 
     /// The parsed descriptor of `fn_hash`, cached.

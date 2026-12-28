@@ -62,6 +62,15 @@ pub trait Runtime: Send + Sync {
         let _ = descriptor;
         Stopping::default()
     }
+
+    /// Whether the function's body may catch a fault (SPEC 15.12, `otherwise`), derived from the descriptor alone: the
+    /// receipt of such a figure does not name the cells that failed, so its way (SPEC 16.10) is not told by it. This engine
+    /// knows of each answer whether a fault was caught for it, and does not ask; another reader of receipts has to. A
+    /// runtime that wraps another passes this on. Provided: `true`. Provisional.
+    fn catches(&self, descriptor: &FunctionDescriptor) -> bool {
+        let _ = descriptor;
+        true
+    }
 }
 
 /// What a function's body says of stopping ([`Runtime::stopping`]). Provisional.

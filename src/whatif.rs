@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 
 use datumesh_core::{
@@ -17,7 +18,7 @@ use datumesh_core::{
 use crate::check::{check_args, check_no_slice};
 use crate::engine::{Engine, STORED};
 use crate::error::{EngineError, Stopped, StoreError};
-use crate::eval::{Done, Req};
+use crate::eval::{Done, Evaluated, Req};
 use crate::runtime::{Budget, Pattern, SlicePattern};
 use crate::slice::cells_slice;
 
@@ -125,10 +126,35 @@ pub struct ScenarioAnswer {
     /// The lists the figure read (and the solve's target) that the overrides do not reach, though a cell they change
     /// belongs there; sorted by the list's id. Not empty: the value may leave out what the scenario means. Provisional.
     pub lists_missed: Vec<ListMissed>,
+    /// What its evaluation found, so that its checks ([`Engine::checks`]) evaluate nothing twice.
+    pub(crate) evaluated: Kept,
 }
 
-/// What a solve gives: the requested cell's value, the varied cell with the value found for it, and the lists not reached.
-type Solved = (Scalar, Option<(Cell, Scalar)>, Vec<ListMissed>);
+/// What an evaluation in a scope found, kept with its answer and no part of what the answer says.
+#[derive(Clone, Default)]
+pub(crate) struct Kept(pub(crate) Option<Arc<Evaluated>>);
+
+impl PartialEq for Kept {
+    fn eq(&self, _: &Kept) -> bool {
+        true
+    }
+}
+
+impl fmt::Debug for Kept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("..")
+    }
+}
+
+impl Kept {
+    fn of(req: Req<'_>) -> Kept {
+        Kept(req.into_evaluated().map(Arc::new))
+    }
+}
+
+/// What a solve gives: the requested cell's value, the varied cell with the value found for it, the lists not reached, and
+/// what the last evaluation found.
+type Solved = (Scalar, Option<(Cell, Scalar)>, Vec<ListMissed>, Kept);
 
 /// A list of a stored function that a scenario's figure read and that no override names, though a cell that the scenario
 /// changes belongs to it: a slice override changes the one slice it names, no other. Provisional.
@@ -302,14 +328,14 @@ impl Engine {
         // One budget for the whole request: a solve's iterations share its fuel.
         let budget = Budget::with_work(self.fuel, self.work_limit);
         let ty = desc.signature.returns.ty;
-        let (value, solved, lists_missed) = match solve {
+        let (value, solved, lists_missed, evaluated) = match solve {
             None => {
-                let (value, lists_missed) = self.scope_value(&target, &desc, &a, &now, &scope, &budget)?;
-                (value, None, lists_missed)
+                let (value, lists_missed, evaluated) = self.scope_value(&target, &desc, &a, &now, &scope, &budget)?;
+                (value, None, lists_missed, evaluated)
             }
             Some(s) => self.solve(s, &target, &desc, &a, &now, &scope, &budget)?,
         };
-        Ok(ScenarioAnswer { cell: target, ty, value, asof: a, overrides: list, solved, lists_missed })
+        Ok(ScenarioAnswer { cell: target, ty, value, asof: a, overrides: list, solved, lists_missed, evaluated })
     }
 
     /// The values of several `cells` as of one `asof` (else now), under one set of `overrides`: the scenario of each, as
@@ -353,13 +379,18 @@ impl Engine {
             let ty = desc.signature.returns.ty;
             let lists_missed = req.lists_missed_by(&target.id());
             let (asof, overrides) = (a.clone(), list.clone());
-            Ok(ScenarioAnswer { cell: target, ty, value, asof, overrides, solved: None, lists_missed })
+            let evaluated = Kept::default();
+            Ok(ScenarioAnswer { cell: target, ty, value, asof, overrides, solved: None, lists_missed, evaluated })
         };
         let mut answers: Vec<_> = cells.iter().map(&mut ask).collect();
         for (cell, answer) in cells.iter().zip(&mut answers) {
             if matches!(answer, Err(EngineError::BudgetExceeded { .. } | EngineError::WorkExceeded { .. })) {
                 *answer = ask(cell);
             }
+        }
+        let evaluated = Kept::of(req);
+        for answer in answers.iter_mut().flatten() {
+            answer.evaluated = evaluated.clone();
         }
         Ok(answers)
     }
@@ -558,7 +589,8 @@ impl Engine {
     }
 
     /// The value of `target` in `scope` as of `asof`: the override's value when it is
-    /// overridden, else what the scenario evaluation gives; with the lists it read that the scenario does not reach.
+    /// overridden, else what the scenario evaluation gives; with the lists it read that the scenario does not reach, and
+    /// what it found.
     fn scope_value(
         &self,
         target: &Cell,
@@ -567,10 +599,11 @@ impl Engine {
         now: &str,
         scope: &Arc<Scope>,
         budget: &Budget,
-    ) -> Result<(Scalar, Vec<ListMissed>), EngineError> {
+    ) -> Result<(Scalar, Vec<ListMissed>, Kept), EngineError> {
         let mut req = Req::scoped(self, asof, now, scope.clone(), budget);
         let value = scoped_value(&mut req, target, desc)?;
-        Ok((value, req.lists_missed_by(&target.id())))
+        let lists_missed = req.lists_missed_by(&target.id());
+        Ok((value, lists_missed, Kept::of(req)))
     }
 
     /// The solve of [`Engine::whatif`] (E2): bisection of `target - equals` over `vary`. Out of
@@ -614,7 +647,7 @@ impl Engine {
                 let (_, sc) = trial(x)?;
                 let found = self.scope_value(&solve_target, &solve_desc, asof, now, &sc, budget);
                 // A value under which the target stops is no solution (5.9).
-                let (v, lists) = found.map_err(|e| match e {
+                let (v, lists, _) = found.map_err(|e| match e {
                     EngineError::Stopped(_) => EngineError::WhatifNoSolution,
                     e => e,
                 })?;
@@ -656,8 +689,9 @@ impl Engine {
                 }
             };
             let (value, sc) = trial(x)?;
-            let (v, lists) = self.scope_value(target, desc, asof, now, &sc, budget)?;
-            Ok((v, Some((vary.clone(), value)), ListMissed::merged(lists_missed.take().into_iter().chain(lists))))
+            let (v, lists, evaluated) = self.scope_value(target, desc, asof, now, &sc, budget)?;
+            let lists = ListMissed::merged(lists_missed.take().into_iter().chain(lists));
+            Ok((v, Some((vary.clone(), value)), lists, evaluated))
         })();
         match result {
             Err(EngineError::BudgetExceeded { .. } | EngineError::WorkExceeded { .. }) => {

@@ -2,6 +2,20 @@
 
 All notable changes to `datumesh-engine`.
 
+## 0.8.3 (2026-12-28)
+
+**Repaired: an engine that goes on running could keep a figure over a function that its name no longer means** (since 0.4.2). `top`
+reads `mid`, and `mid` is bound to another function that gives the same value: `top` keeps its receipt, which is older than that binding,
+though it now rests on the new function. When `mid` was bound once more and a recorded row below it had changed, the engine took the read
+for one pinned by hash (`super`) and went on answering by the function of between, as long as the figure was in memory. A new
+process answered rightly. The engine now goes by the names the answer recorded. A home or a mesh needs nothing but the new version.
+
+**Repaired: a figure of the past could be answered as of now** (since 0.7.1), only in an engine that stores what reads as of a past time make
+(`EngineBuilder::store_past_reads`, on by default; the mesh sets it off). Such a read wrote a lineage check saying that every version stored by
+then was seen, those after the past time too, and the next read as of now believed it until something the figure rests on was stored. A read as of a named time now writes no
+check: the first read as of now walks the figure's inputs once and writes it. A check written wrongly before stays in the store until then; a program that
+builds its own engine with this setting on and has asked of the past removes the rows of `computed_checks`, which are made again.
+
 ## 0.8.2 (2026-12-25)
 
 **Repaired: a figure kept because its value came out equal could be served for good after its new inputs changed.** With

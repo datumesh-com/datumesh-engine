@@ -1,6 +1,6 @@
 [package]
 name = "datumesh-engine"
-version = "0.8.2"
+version = "0.8.3"
 description = "The Datumesh engine: the value of a cell as of a time, from stored receipts or by evaluating functions; memoised, and signed for computed cells."
 edition = "2021"
 rust-version = "1.97"
@@ -185,4 +185,8 @@ required-features = ["native-test"]
 
 [[test]]
 name = "random_formulas"
+required-features = ["native-test"]
+
+[[test]]
+name = "rebound_in_memory"
 required-features = ["native-test"]

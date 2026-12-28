@@ -430,6 +430,12 @@ impl Rd {
     }
 }
 
+/// Whether `read` is just what the receipt `r` cites.
+fn same_way(read: &[Rd], r: &Receipt) -> bool {
+    let now: BTreeSet<&str> = read.iter().map(Rd::entry).collect();
+    now.len() == r.inputs().len() && r.inputs().iter().all(|i| now.contains(i.as_str()))
+}
+
 /// What the evaluation of a cell reads, on its way ([`Req::way`]).
 #[derive(Clone, Debug)]
 pub(crate) enum Passed {
@@ -1744,9 +1750,15 @@ impl<'e> Req<'e> {
         }
         let read = std::mem::take(read);
         let names = std::mem::take(names);
-        // Licence inheritance (SPEC 8.5): kept only while the rule allows its licence.
+        // Licence inheritance (SPEC 8.5): kept only while the rule allows its licence. Its inputs did not change when they
+        // are those it last stood on, which need not be those its receipt cites.
         let parsed = self.eng.parsed(&ans.hash, &ans.bytes)?;
-        if !self.reusable(f, &read, &parsed.receipt)? {
+        let unchanged = ans.inputs.len() == read.len()
+            && ans.inputs.iter().zip(&read).all(|(u, now)| match u {
+                Use::Cell { hash, .. } => hash == now.entry(),
+                Use::Slice(s) => s.entry == now.entry(),
+            });
+        if !self.reusable(f, &read, &parsed.receipt, unchanged)? {
             f.state = State::FromStore;
             return Ok(Step::Again);
         }
@@ -2215,10 +2227,11 @@ impl<'e> Req<'e> {
         let read = std::mem::take(read);
         let names = std::mem::take(names);
         // Licence inheritance (SPEC 8.5): a version whose licence the rule no longer gives
-        // (a receipt signed before 0.4.1, an input now under another licence) is evaluated
+        // (a receipt signed before 0.4.1, an input now under another licence), or that would be
+        // kept over changed inputs whose licence is not open any more, is evaluated
         // again, then signed again or refused. A refusal the rule gives now, over the same
         // members' licences, is given without evaluating again (G3: the row's licences).
-        if !self.reusable(f, &read, &cand.receipt)? {
+        if !self.reusable(f, &read, &cand.receipt, same_way(&read, &cand.receipt))? {
             let licences = self.licences(&read)?;
             let issued = self.issued.clone();
             let rule = self.inherit(f, &licences, &issued, &self.eng.licence.clone())?;
@@ -3603,7 +3616,7 @@ impl<'e> Req<'e> {
         if let Some(c) = &cand {
             if c.receipt.value() == &value
                 && (!how.dependent || c.receipt.asof() == f.asof)
-                && self.entitled_with(f, &licences, &c.receipt)?
+                && self.keepable(f, read, &licences, &c.receipt, same_way(read, &c.receipt), how.computed)?
             {
                 existing = Some(c.clone());
             } else if self.scope.is_none() && c.receipt.tx() == tx && c.receipt.asof() == asof {
@@ -3898,13 +3911,92 @@ impl<'e> Req<'e> {
         Ok(now.licence.as_deref() == Some(r.licence()))
     }
 
-    /// [`entitled_with`](Req::entitled_with) over the licences of `read`.
-    fn reusable(&mut self, f: &Frame, read: &[Rd], r: &Receipt) -> Result<bool, EngineError> {
+    /// [`keepable`](Req::keepable) over the licences of `read`, of which each gave its value.
+    fn reusable(&mut self, f: &Frame, read: &[Rd], r: &Receipt, unchanged: bool) -> Result<bool, EngineError> {
         if r.inputs().is_empty() {
             return Ok(true);
         }
         let licences = self.licences(read)?;
-        self.entitled_with(f, &licences, r)
+        self.keepable(f, read, &licences, r, unchanged, true)
+    }
+
+    /// Whether receipt `r` of frame `f`'s cell may be given for the value over `read`, whose licences are `licences`: it is
+    /// [entitled](Req::entitled_with), and, unless its inputs are `unchanged`, the rule allows a computation over them now.
+    /// To say that the value also comes from other inputs is a new statement (SPEC 8.5): a permission closed since covers
+    /// what was issued while it was open, not that. `whole`: nothing the evaluation read failed.
+    fn keepable(
+        &mut self,
+        f: &Frame,
+        read: &[Rd],
+        licences: &[String],
+        r: &Receipt,
+        unchanged: bool,
+        whole: bool,
+    ) -> Result<bool, EngineError> {
+        if !self.entitled_with(f, licences, r)? {
+            return Ok(false);
+        }
+        if unchanged || licences.iter().all(|l| is_open(l)) {
+            return Ok(true);
+        }
+        let issued = self.issued.clone();
+        let now = self.inherit(f, licences, &issued, &self.eng.licence.clone())?;
+        Ok(now.licence.is_some() || (whole && self.stood_on(f, read)?))
+    }
+
+    /// Whether the held version of frame `f` was last found to stand on just these inputs: each was in the store then, at the
+    /// check kept with the version, and means what it did. That statement was made when it was allowed. What cannot be
+    /// told from the store (no check, a list read at keys, a pinned read, one at another time) is no.
+    fn stood_on(&mut self, f: &Frame, read: &[Rd]) -> Result<bool, EngineError> {
+        let Some(row) = f.held.clone() else { return Ok(false) };
+        if self.scope.is_some() || f.asof < row.checked_recorded {
+            return Ok(false);
+        }
+        let named = |name: &str, hash: &str| {
+            let mut names = row.lineage.names.iter().zip(&row.lineage.name_fns);
+            names.any(|(n, h)| n == name && h == hash)
+        };
+        for rd in read {
+            let stood = match rd {
+                Rd::Cell { ans, at: None } => {
+                    named(&ans.cell.function_name(), &ans.cell.fn_hash) && self.stood_at(ans, &row, &f.asof)?
+                }
+                Rd::Cell { .. } => false,
+                Rd::Slice(s) if !named(&s.fn_name, &s.fn_hash) => false,
+                Rd::Slice(s) if s.computed => {
+                    let mut all = true;
+                    for a in &s.member_ans {
+                        all = all && self.stood_at(a, &row, &f.asof)?;
+                    }
+                    all
+                }
+                Rd::Slice(s) => s.seen_seq > 0 && s.seen_seq <= row.checked_seq,
+            };
+            if !stood {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether the receipt of `ans` answered already at the check `row` of a version that reads it.
+    fn stood_at(&self, ans: &Ans, row: &datumesh_store::CheckRow, asof: &str) -> Result<bool, EngineError> {
+        let Some(desc) = self.eng.descriptor_of(&ans.cell.fn_hash)? else { return Ok(false) };
+        if desc.lang == STORED {
+            let found = self
+                .eng
+                .store
+                .stored_asof_with_receipt(&ans.id, asof)
+                .map_err(|e| StoreError::new("stored_asof", e))?;
+            return Ok(found.is_some_and(|(v, _)| v.receipt_hash == ans.hash && v.seq <= row.checked_seq));
+        }
+        match self.eng.store.held_check(&ans.id, asof) {
+            Ok(Some((v, Some(own)))) => Ok(v.receipt_hash == ans.hash
+                && own.born_seq <= row.checked_seq
+                && own.born_recorded <= row.checked_recorded),
+            Ok(_) | Err(datumesh_store::Error::Unsupported(_)) => Ok(false),
+            Err(e) => Err(StoreError::new("held_check", e).into()),
+        }
     }
 
     /// The distinct licences of a slice read's members, as the licence rule reads them (a stored member's from its

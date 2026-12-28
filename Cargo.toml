@@ -331,3 +331,7 @@ required-features = ["native-test"]
 [[test]]
 name = "rebound_in_memory"
 required-features = ["native-test"]
+
+[[test]]
+name = "closed_permission"
+required-features = ["native-test"]

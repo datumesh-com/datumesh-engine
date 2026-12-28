@@ -14,6 +14,11 @@ value came out equal when a function it reads was bound anew rests on the new fu
 recorded row below it changed after that name was bound once more, the engine took the read for one pinned by hash (`super`) and kept
 the figure by the function of between, as long as it was in memory; a new process answered rightly. It now goes by the names the answer recorded.
 
+**Repaired: a figure over restricted data was kept over other inputs after its permission was closed** (provisional; SPEC 8.5). When an input
+changed and the value came out equal, the old receipt was given for the new inputs too, though a new computation over them was refused.
+It is refused now (`EngineError::Unlicensed`), and given again when the permission is open again. A figure whose inputs did not change since it
+was last found to stand is given as before, also when they changed while the permission was open.
+
 **Checks beside a figure** (provisional; SPEC 16.10): `Engine::checks(figure, asof, reader, limit)` says what the checks on a figure's way
 answer (`datumesh_core::Checks`): those that classes name (`checked_by`) for its cell and for every cell its evaluation reads as of that
 instant, each once. `figure` is a cell, or a scenario's answer, whose checks are worked out with the overrides in place and from

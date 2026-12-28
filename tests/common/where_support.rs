@@ -56,7 +56,7 @@ pub fn where_rows(i: &mut dyn Inputs, f: &str, v: &Scalar) -> Result<Vec<Member>
 /// The key set of these values of the open argument `id`.
 pub fn ids_set(ids: impl IntoIterator<Item = Scalar>) -> KeySet {
     let keys: BTreeSet<Vec<Scalar>> = ids.into_iter().map(|v| vec![v]).collect();
-    KeySet::new(["id".to_string()].into_iter().collect(), keys.into_iter().collect()).unwrap()
+    KeySet::new(["id"], keys).unwrap()
 }
 
 /// The amounts at the keys of `rows`: every line of each (`for_each(amount(id: *, no: *), rows)`).

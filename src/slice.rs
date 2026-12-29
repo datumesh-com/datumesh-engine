@@ -154,6 +154,21 @@ pub(crate) fn holds(pattern: &SlicePattern, args: &Args) -> bool {
     })
 }
 
+/// Two cells of the slice `pattern` in key order (SPEC 15.13), as the store gives a stored function's: by the open and
+/// ranged arguments in ascending name order, each by its type's name and then in that type's order.
+pub(crate) fn cmp_keys(pattern: &SlicePattern, a: &Args, b: &Args) -> Ordering {
+    pattern
+        .iter()
+        .filter(|(_, p)| !matches!(p, Pattern::Value(_)))
+        .filter_map(|(k, _)| a.get(k).and_then(Arg::scalar).zip(b.get(k).and_then(Arg::scalar)))
+        .map(|(x, y)| {
+            let types = x.ty().as_str().cmp(y.ty().as_str());
+            types.then_with(|| cmp_lexical(x.ty(), x.lexical(), y.lexical()))
+        })
+        .find(|o| o.is_ne())
+        .unwrap_or(Ordering::Equal)
+}
+
 /// The version slice of `cell` over `[from, to]`.
 pub(crate) fn versions_slice(cell: &Cell, from: &str, to: &str) -> Result<Slice, Error> {
     Slice::from_value(&Value::Object(vec![

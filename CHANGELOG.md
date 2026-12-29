@@ -4,6 +4,22 @@ All notable changes to `datumesh-engine`.
 
 ## Unreleased
 
+**A what-if does not read the same recorded lists again.** A scenario as of now keeps the lists of recorded functions it reads, as recorded and
+without its changes, among the kept lists (`kept_lists`, `cache_bytes`), and the next question or scenario uses them under the rules of any
+kept list. A list the changes do not touch is used without a copy; a touched one is laid over a copy that belongs to the scenario alone. The
+members' licences stay with the list, so their receipts are not read again. A scenario with a named asof uses kept lists and keeps none, also when
+the asof is the present instant. Computed lists are read as before.
+
+**A what-if as of now waits for a writer in flight**, as a question does: it passes the store's barrier before its first read, and can end in the
+same error when the writer takes too long. One with a named asof does not wait, as before.
+
+**`Engine::whatif_current(cell, arrival, overrides, solve)` and `Engine::whatif_many_current(cells, arrival, overrides)`** (provisional), as
+`get_cell_current`: a scenario as of now whose instant the caller has pinned. Given to `whatif` as its asof, that instant is a named one.
+
+**Change of behaviour: a list in a what-if is in key order** (SPEC 15.13), as in any other question and as the books would give it; it was in the
+order of the cell ids. The value of a Python or native function that depends on the order of the members can change in a what-if; until now it could
+differ from the real figure even when the scenario changed nothing in the list. Formulas put their members in order themselves.
+
 **A figure of the past is no longer answered as of now** (in a part of the cases since 0.7.1). A read as of a past time that made a new figure over a held one, for
 example one two levels above it, wrote a check saying that every version stored by then was seen, those after that time
 too. The next read as of now, by an engine that did not have the figure in memory, answered the past value until something it rests on was

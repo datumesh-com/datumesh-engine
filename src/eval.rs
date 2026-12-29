@@ -30,7 +30,7 @@ use crate::memo::{Entry, Watch};
 use crate::runtime::{Budget, FnBinding, Input, Inputs, Member, Pattern, ReceiptTerms, SlicePattern, Stopping};
 use crate::sign::receipt_json;
 use crate::size::{args as args_bytes, text};
-use crate::slice::{cells_slice, extent_cells, spec_of, versions_cell, versions_slice, Given, Spec};
+use crate::slice::{cells_slice, cmp_keys, extent_cells, spec_of, versions_cell, versions_slice, Given, Spec};
 use crate::whatif::{scoped_hash, Scope};
 
 /// The earliest instant: the asof and tx of a computed receipt with no inputs.
@@ -272,6 +272,9 @@ pub(crate) struct SliceRead {
     memo: bool,
 }
 
+/// A recorded member's licence once its receipt was read, shared by every copy of the member.
+type MemberLicence = Arc<OnceLock<Arc<str>>>;
+
 /// What a list over a computed function rests on, all its members together: while none of it moved, the list is the
 /// slice at its asof and later, and its members need not be asked one by one.
 #[derive(Debug)]
@@ -347,6 +350,9 @@ pub(crate) struct MemberRec {
     recorded: String,
     /// A member a scenario changed: its hash is a scenario's, not a receipt's.
     scoped: bool,
+    /// Of a recorded member of a stored function: a scenario's copy of a kept list finds here what was read for the list,
+    /// and the list what was read for the copy ([`Req::slice_licences`]). None for any other.
+    licence: Option<MemberLicence>,
 }
 
 impl MemberRec {
@@ -358,6 +364,8 @@ impl MemberRec {
                 .sum::<usize>()
             + text(self.recorded.len())
             + args_bytes(&self.args)
+            // Counted from the start, known or not; the text itself is shared by the list's members.
+            + self.licence.as_ref().map_or(0, |_| text(16 + std::mem::size_of::<OnceLock<Arc<str>>>()))
     }
 
     fn input(&self) -> Input {
@@ -581,6 +589,9 @@ pub(crate) struct Req<'e> {
     /// The overrides of a scenario ([`Engine::whatif`](crate::Engine::whatif)): the request
     /// evaluates in its scope, and writes nothing.
     scope: Option<Arc<Scope>>,
+    /// Whether a list of a stored function that it reads as of its asof may be kept in memory: a request outside a scenario
+    /// keeps by its own rule and does not ask. Of a scenario, one as of now that has passed the store's barrier.
+    keeps: bool,
     /// The function names each function (its name and hash) reaches, itself included, as of the request's asof (see [`Req::dependent`]).
     closures: HashMap<(String, String), Arc<HashSet<String>>>,
     /// The functions a name was ever bound to at or before an instant, once asked ([`Req::reads_below`]).
@@ -928,6 +939,8 @@ impl<'e> Req<'e> {
     pub(crate) fn resume(eng: &'e Engine, asof: &str, found: &Evaluated) -> Req<'e> {
         let budget = Budget::with_work(eng.fuel, eng.work_limit);
         let mut req = Req::scoped(eng, asof, &found.issued, found.scope.clone(), &budget);
+        // It has not passed the barrier itself.
+        req.keeps = false;
         req.done = found.done.clone();
         req.slices = found.slices.clone();
         req
@@ -977,6 +990,7 @@ impl<'e> Req<'e> {
             learned: Vec::new(),
             budget: Budget::with_work(eng.fuel, eng.work_limit),
             scope: None,
+            keeps: false,
             closures: HashMap::new(),
             bound: HashMap::new(),
             stops: HashMap::new(),
@@ -999,6 +1013,7 @@ impl<'e> Req<'e> {
     pub(crate) fn scoped(eng: &'e Engine, asof: &str, issued: &str, scope: Arc<Scope>, budget: &Budget) -> Req<'e> {
         let mut req = Req::new(eng, asof, issued);
         req.budget = budget.share();
+        req.keeps = scope.current;
         req.scope = Some(scope);
         req
     }
@@ -2732,6 +2747,7 @@ impl<'e> Req<'e> {
                         asof: a.asof.clone(),
                         recorded: a.tx.clone(),
                         scoped: false,
+                        licence: None,
                     });
                 }
                 lo = member_ans.iter().map(|a| a.lo.clone()).max();
@@ -2773,15 +2789,9 @@ impl<'e> Req<'e> {
                 };
                 let changed = match held {
                     Some(s) => {
-                        if self.scope.is_none() {
-                            self.slices.insert(key, s.clone());
-                            return Ok(SliceOutcome::Ready(s));
-                        }
-                        // A scenario over it: its overrides apply to a copy.
-                        seen_seq = s.seen_seq;
-                        members = s.members.clone();
-                        withdrawn_at = s.withdrawn.clone();
-                        false
+                        let s = self.in_scope(&spec, s, asof)?;
+                        self.slices.insert(key, s.clone());
+                        return Ok(SliceOutcome::Ready(s));
                     }
                     None => {
                         // The slice's seq is read before its members (G3): a change after it is one the
@@ -2814,6 +2824,7 @@ impl<'e> Req<'e> {
                                 asof,
                                 recorded: v.version.recorded,
                                 scoped: false,
+                                licence: Some(MemberLicence::default()),
                             });
                         }
                         // SPEC 8.2: a withdrawal that left a member out counts for the reader's time, and so does every
@@ -2838,25 +2849,12 @@ impl<'e> Req<'e> {
                     seen_seq = 0;
                 }
                 hi = if self.eng.memo.enabled() && changed { Some(just_after(asof)) } else { None };
-                match &self.scope {
-                    Some(scope) => apply_scope(scope, &slice, &spec, keys.as_deref(), asof, &mut members),
-                    None if !changed => keep = cleared,
-                    None => {}
+                // The members are those recorded: a scenario's changes are laid over the list below, once it is kept. A
+                // scenario keeps only what it reads as of its own now, and nothing when its asof was named (G10).
+                if !changed && (self.scope.is_none() || (self.keeps && asof == self.asof)) {
+                    keep = cleared;
                 }
-                let to = match &spec {
-                    Spec::Versions { to, .. } => Some(to.clone()),
-                    Spec::Cells { .. } | Spec::Valued { .. } => None,
-                };
-                if keys.as_ref().is_some_and(|k| lacks_member(k, &members)) {
-                    self.look_at(&slice, &members);
-                    return Ok(SliceOutcome::NoMember(withdrawn_at));
-                }
-                lo = members
-                    .iter()
-                    .map(|m| m.asof.clone())
-                    .chain(to)
-                    .chain(withdrawn_at.as_ref().map(|w| w.1.clone()))
-                    .max();
+                lo = holds_from(&spec, &members, withdrawn_at.as_ref());
                 memo = true;
             }
         }
@@ -2898,8 +2896,50 @@ impl<'e> Req<'e> {
             None if s.computed && self.scope.is_none() && !self.apart => self.eng.memo.share(s),
             None => s,
         };
+        let s = self.in_scope(&spec, s, asof)?;
+        if s.keys().is_some_and(|k| lacks_member(k, &s.members)) {
+            self.look_at(&s.slice, &s.members);
+            return Ok(SliceOutcome::NoMember(s.withdrawn.clone()));
+        }
         self.slices.insert(key, s.clone());
         Ok(SliceOutcome::Ready(s))
+    }
+
+    /// The list `read` of a stored function (`spec`), as recorded, as this request reads it as of `asof`: itself outside a
+    /// scenario, and in one that changes nothing in it; else a copy with the changes in it, the request's own. `read` may
+    /// be the one kept for every question, so it is never changed.
+    fn in_scope(&self, spec: &Spec, read: Arc<SliceRead>, asof: &str) -> Result<Arc<SliceRead>, EvalError> {
+        let Some(scope) = self.scope.as_deref().filter(|_| !read.computed) else { return Ok(read) };
+        let Some(members) = apply_scope(scope, &read, spec, asof) else { return Ok(read) };
+        let mut hashes: Vec<String> = members.iter().map(|m| m.hash.clone()).collect();
+        hashes.sort();
+        hashes.dedup();
+        let manifest = Manifest::new((*read.slice).clone(), hashes).map_err(EvalError::InvalidInput)?;
+        let left = read.withdrawn.as_ref();
+        Ok(Arc::new(SliceRead {
+            key: read.key.clone(),
+            watch: read.watch.clone(),
+            given: false,
+            entry: manifest.entry(),
+            manifest: Arc::new(manifest.canonical()),
+            set: Some(manifest),
+            seen_seq: read.seen_seq,
+            licences: OnceLock::new(),
+            withdrawn: read.withdrawn.clone(),
+            stands: None,
+            recorded: AtomicBool::new(false),
+            asof: asof.to_string(),
+            slice: read.slice.clone(),
+            fn_name: read.fn_name.clone(),
+            fn_hash: read.fn_hash.clone(),
+            computed: false,
+            member_ans: Vec::new(),
+            lo: holds_from(spec, &members, left),
+            hi: read.hi.clone(),
+            tx: members.iter().map(|m| m.recorded.clone()).chain(left.map(|w| w.0.clone())).max(),
+            memo: true,
+            members,
+        }))
     }
 
     /// What left `slice` of a stored function without a member as of `asof` (SPEC 8.2): the latest tx and the latest asof of
@@ -3979,25 +4019,36 @@ impl<'e> Req<'e> {
 
     /// The distinct licences of a slice read's members, as the licence rule reads them (a stored member's from its
     /// receipt; a scoped member counts with the mesh's own licence). Found once for each read and kept with it:
-    /// receipts never change. What the licences allow is judged by each request.
+    /// receipts never change, and with each member, for the copies a scenario makes of the list. No receipt is read but those of
+    /// `s`'s own members. What the licences allow is judged by each request.
     fn slice_licences<'s>(&self, s: &'s SliceRead) -> Result<&'s [String], EngineError> {
         if let Some(l) = s.licences.get() {
             return Ok(l);
         }
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<Arc<str>> = HashSet::new();
         let mut out: Vec<String> = Vec::new();
-        let mut add = |l: &str| {
-            if !seen.contains(l) {
-                seen.insert(l.to_string());
-                out.push(l.to_string());
+        // The licence's one text in this list.
+        let mut add = |l: &str| -> Arc<str> {
+            if let Some(held) = seen.get(l) {
+                return held.clone();
             }
+            let l: Arc<str> = Arc::from(l);
+            seen.insert(l.clone());
+            out.push(l.to_string());
+            l
         };
         if s.computed {
-            s.member_ans.iter().for_each(|a| add(&a.licence));
+            for a in &s.member_ans {
+                add(&a.licence);
+            }
         } else {
             for m in &s.members {
                 if m.scoped {
                     add(&self.eng.licence);
+                    continue;
+                }
+                if let Some(l) = m.licence.as_ref().and_then(|l| l.get()) {
+                    add(l);
                     continue;
                 }
                 let Some(p) = self.receipt(&m.hash)? else {
@@ -4007,7 +4058,11 @@ impl<'e> Req<'e> {
                     )
                     .into());
                 };
-                add(p.receipt.licence());
+                let found = add(p.receipt.licence());
+                if let Some(l) = &m.licence {
+                    // Set meanwhile by another request: the same receipt's.
+                    let _ = l.set(found);
+                }
             }
         }
         Ok(s.licences.get_or_init(|| out))
@@ -4298,41 +4353,47 @@ struct Child {
     desc: Arc<FunctionDescriptor>,
 }
 
-/// Applies a scenario to the members of a slice of a stored function (`spec`; at `keys`, when it is read there) as of
-/// `asof`: they are those recorded without every cell the scenario changes, and every cell it gives a value that belongs to
-/// the slice, by its arguments, its value and its keys; sorted by cell id. The versions of a cell stay as recorded, but for
-/// the value given to the cell.
-fn apply_scope(
-    scope: &Scope,
-    slice: &Slice,
-    spec: &Spec,
-    keys: Option<&KeySet>,
-    asof: &str,
-    members: &mut Vec<MemberRec>,
-) {
+/// Where the list `spec` of a stored function with these members holds from: the latest asof of a member, of a version
+/// slice's end, and of what left it (`left`, as [`SliceRead::withdrawn`]).
+fn holds_from(spec: &Spec, members: &[MemberRec], left: Option<&(String, String)>) -> Option<String> {
+    let to = match spec {
+        Spec::Versions { to } => Some(to.clone()),
+        Spec::Cells { .. } | Spec::Valued { .. } => None,
+    };
+    members.iter().map(|m| m.asof.clone()).chain(to).chain(left.map(|w| w.1.clone())).max()
+}
+
+/// The members of the list `read` of a stored function (`spec`), as recorded, with a scenario's changes as of `asof`: those
+/// recorded without every cell the scenario changes, and every cell it gives a value that belongs to the slice, by its
+/// arguments, its value and its keys; in key order, as the store gives them. The versions of a cell stay as recorded, but
+/// for the value given to the cell. None when the scenario changes nothing in the list: then no member is copied.
+fn apply_scope(scope: &Scope, read: &SliceRead, spec: &Spec, asof: &str) -> Option<Vec<MemberRec>> {
     let pattern = match spec {
         Spec::Cells { pattern } | Spec::Valued { pattern } => pattern,
         Spec::Versions { .. } => {
-            for m in members.iter_mut() {
+            if !read.members.iter().any(|m| scope.value_of(&m.id).is_some()) {
+                return None;
+            }
+            let mut members = read.members.clone();
+            for m in &mut members {
                 if let Some(v) = scope.value_of(&m.id) {
                     m.value = v.clone();
                     m.hash = scoped_hash(&m.id, v);
                     m.scoped = true;
                 }
             }
-            return;
+            return Some(members);
         }
     };
-    let leaves = scope.leaves(slice);
-    members.retain(|m| leaves(&m.id, &m.args));
-    let value = slice.value_part().map(|(_, value)| value);
-    for c in scope.given_to(slice, pattern) {
+    let value = read.slice.value_part().map(|(_, value)| value);
+    let mut given = Vec::new();
+    for c in scope.given_to(&read.slice, pattern) {
         let Some(v) = &c.value else { continue };
-        if value.is_some_and(|value| v != value) || keys.is_some_and(|k| !k.contains(&c.cell.args)) {
+        if value.is_some_and(|value| v != value) || read.keys().is_some_and(|k| !k.contains(&c.cell.args)) {
             continue;
         }
         let id = c.cell.id();
-        members.push(MemberRec {
+        given.push(MemberRec {
             hash: scoped_hash(&id, v),
             id,
             value: v.clone(),
@@ -4341,9 +4402,17 @@ fn apply_scope(
             asof: asof.to_string(),
             recorded: asof.to_string(),
             scoped: true,
+            licence: None,
         });
     }
-    members.sort_by(|a, b| a.id.cmp(&b.id));
+    let leaves = scope.leaves(&read.slice);
+    if given.is_empty() && read.members.iter().all(|m| leaves(&m.id, &m.args)) {
+        return None;
+    }
+    let mut members: Vec<MemberRec> = read.members.iter().filter(|m| leaves(&m.id, &m.args)).cloned().collect();
+    members.extend(given);
+    members.sort_by(|a, b| cmp_keys(pattern, &a.args, &b.args).then_with(|| a.id.cmp(&b.id)));
+    Some(members)
 }
 
 /// A cell's canonical call, as a cycle's path names it (SPEC 5.8): `<ns>/<fn>(<label>: <literal>,

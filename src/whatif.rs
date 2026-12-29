@@ -293,6 +293,8 @@ pub(crate) struct Scope {
     varied: Option<Arc<Changed>>,
     /// No scenario, but every computed cell evaluated ([`Engine::recheck`]): nothing held answers for one.
     pub(crate) recalculated: bool,
+    /// A scenario as of now, which has passed the store's barrier: the lists it reads may be kept in memory, as recorded.
+    pub(crate) current: bool,
 }
 
 impl Scope {
@@ -478,6 +480,11 @@ impl Engine {
     /// Nothing is written: no receipt, computed version, memo entry or signature. The answer
     /// is labelled a scenario, not a fact.
     ///
+    /// With no asof named it is as of now, and like a question as of now it waits for a writer in flight. The lists of
+    /// recorded functions it reads are then kept in memory as recorded, without its changes, for the next question or scenario
+    /// ([`EngineBuilder::kept_lists`](crate::EngineBuilder::kept_lists)). With a named asof, whatever it is, nothing is kept. For a
+    /// request whose now was fixed before, see [`whatif_current`](Engine::whatif_current).
+    ///
     /// Errors: [`EngineError::Override`] for overrides that are not valid (or more than 64) or contradict each other
     /// ([`Engine::override_conflict`] says which cell),
     /// [`EngineError::NotCovered`] when the cell has no value (a fault in scope included),
@@ -493,11 +500,48 @@ impl Engine {
         solve: Option<&Solve>,
     ) -> Result<ScenarioAnswer, EngineError> {
         let now = self.clock.now();
-        let a = asof.or(cell.asof.as_deref()).unwrap_or(&now).to_string();
+        let named = asof.or(cell.asof.as_deref());
+        let a = named.unwrap_or(&now).to_string();
         lexical::check_instant(&a, "$.asof").map_err(EngineError::Invalid)?;
+        self.whatif_at(cell, a, &now, named.is_none(), overrides, solve)
+    }
+
+    /// [`whatif`](Engine::whatif) as of `arrival`, as of now whatever the clock reads when it is evaluated, as
+    /// [`get_cell_current`](Engine::get_cell_current): the caller pinned its now, and no asof was named. A `cell` with an asof of its
+    /// own is refused ([`EngineError::Invalid`]). Provisional.
+    pub fn whatif_current(
+        &self,
+        cell: &CellRef,
+        arrival: &str,
+        overrides: &Overrides,
+        solve: Option<&Solve>,
+    ) -> Result<ScenarioAnswer, EngineError> {
+        let now = self.clock.now();
+        lexical::check_instant(arrival, "$.arrival").map_err(EngineError::Invalid)?;
+        if cell.asof.is_some() {
+            let e = CoreError::new(ErrorCode::Schema, "$.asof", "a scenario as of its arrival: the cell has no asof");
+            return Err(EngineError::Invalid(e));
+        }
+        self.whatif_at(cell, arrival.to_string(), &now, true, overrides, solve)
+    }
+
+    /// The scenario of `cell` as of `a`; `now` is the request's clock reading, `current` whether no asof was named.
+    fn whatif_at(
+        &self,
+        cell: &CellRef,
+        a: String,
+        now: &str,
+        current: bool,
+        overrides: &Overrides,
+        solve: Option<&Solve>,
+    ) -> Result<ScenarioAnswer, EngineError> {
         check_no_slice(&cell.args)?;
         if overrides.len() > MAX_OVERRIDES {
             return Err(EngineError::Override("E_CANON_LIMIT".into()));
+        }
+        // Before its first read, as a question does: what it reads may be kept.
+        if current {
+            self.barrier()?;
         }
         let Some((fn_hash, desc)) = self.function_as_of(&cell.ns, &cell.fn_name, &a)? else {
             return Err(EngineError::NotCovered { fault: None });
@@ -505,16 +549,16 @@ impl Engine {
         let target = cell.resolve(&fn_hash).map_err(EngineError::Invalid)?;
         check_args(&target, &desc).map_err(EngineError::Invalid)?;
         let Built { scope, list, not_recorded } = self.build_scope(overrides, solve.map(|s| &s.vary), &a)?;
-        let scope = Arc::new(scope);
+        let scope = Arc::new(Scope { current, ..scope });
         // One budget for the whole request: a solve's iterations share its fuel.
         let budget = Budget::with_work(self.fuel, self.work_limit);
         let ty = desc.signature.returns.ty;
         let (value, solved, evaluated) = match solve {
             None => {
-                let (value, evaluated) = self.scope_value(&target, &desc, &a, &now, &scope, &budget)?;
+                let (value, evaluated) = self.scope_value(&target, &desc, &a, now, &scope, &budget)?;
                 (value, None, evaluated)
             }
-            Some(s) => self.solve(s, &target, &desc, &a, &now, &scope, &budget)?,
+            Some(s) => self.solve(s, &target, &desc, &a, now, &scope, &budget)?,
         };
         Ok(ScenarioAnswer { cell: target, ty, value, asof: a, overrides: list, solved, not_recorded, evaluated })
     }
@@ -529,7 +573,7 @@ impl Engine {
     /// finished is held. The caller bounds how many there are.
     ///
     /// `asof` is one for all: a cell reference with an asof of its own is refused ([`EngineError::Invalid`]). There is no
-    /// solve. Nothing is written, as by `whatif`. Provisional.
+    /// solve. Nothing is written, as by `whatif`, and lists are kept in memory as by it. Provisional.
     pub fn whatif_many(
         &self,
         cells: &[CellRef],
@@ -539,11 +583,40 @@ impl Engine {
         let now = self.clock.now();
         let a = asof.unwrap_or(&now).to_string();
         lexical::check_instant(&a, "$.asof").map_err(EngineError::Invalid)?;
+        self.whatif_many_at(cells, a, &now, asof.is_none(), overrides)
+    }
+
+    /// [`whatif_many`](Engine::whatif_many) as of `arrival`, as of now whatever the clock reads when it is evaluated, as
+    /// [`whatif_current`](Engine::whatif_current). Provisional.
+    pub fn whatif_many_current(
+        &self,
+        cells: &[CellRef],
+        arrival: &str,
+        overrides: &Overrides,
+    ) -> Result<Vec<Result<ScenarioAnswer, EngineError>>, EngineError> {
+        let now = self.clock.now();
+        lexical::check_instant(arrival, "$.arrival").map_err(EngineError::Invalid)?;
+        self.whatif_many_at(cells, arrival.to_string(), &now, true, overrides)
+    }
+
+    /// The scenarios of `cells` as of `a`; `now` and `current` as in [`whatif_at`](Engine::whatif_at).
+    fn whatif_many_at(
+        &self,
+        cells: &[CellRef],
+        a: String,
+        now: &str,
+        current: bool,
+        overrides: &Overrides,
+    ) -> Result<Vec<Result<ScenarioAnswer, EngineError>>, EngineError> {
         if overrides.len() > MAX_OVERRIDES {
             return Err(EngineError::Override("E_CANON_LIMIT".into()));
         }
+        if current {
+            self.barrier()?;
+        }
         let Built { scope, list, not_recorded } = self.build_scope(overrides, None, &a)?;
-        let mut req = Req::scoped(self, &a, &now, Arc::new(scope), &Budget::with_work(self.fuel, self.work_limit));
+        let scope = Arc::new(Scope { current, ..scope });
+        let mut req = Req::scoped(self, &a, now, scope, &Budget::with_work(self.fuel, self.work_limit));
         let mut ask = |cell: &CellRef| -> Result<ScenarioAnswer, EngineError> {
             if cell.asof.is_some() {
                 let e = CoreError::new(ErrorCode::Schema, "$.asof", "one asof for all the cells of a scenario");

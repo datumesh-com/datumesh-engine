@@ -43,7 +43,8 @@
 //!
 //! The lists that requests read are kept too, so that many computed cells over one list read its members once. A kept list is one shared [`SliceRead`]: the answers that read it hold the same copy.
 //! One over a stored function holds facts of the store only (members, times, the members' licences), never a decision: names, licences accepted,
-//! declarations and a scenario's overrides are judged by each request. It is not told of writes: a list is used only
+//! declarations and a scenario's overrides are judged by each request. A scenario as of now keeps what it reads of a stored function as
+//! any question does, as it is recorded; its changes are laid over a copy of its own (`Req::in_scope`). It is not told of writes: a list is used only
 //! after the store has said, in this request, that no version of the slice was stored since it was read
 //! (`Req::kept_slice`), and only as of its own asof or later; one a later version may change with the asof alone is
 //! never kept. One over a computed function holds its members' answers, and is used while nothing they rest on moved

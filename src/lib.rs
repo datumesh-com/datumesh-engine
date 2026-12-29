@@ -285,7 +285,8 @@
 //! change was written under. A solve
 //! ([`Solve`]) finds the value of one number cell by bisection. [`Engine::whatif_many`] (provisional)
 //! answers several cells under one set of overrides, each with its own error, evaluating what they
-//! share once.
+//! share once. [`Engine::whatif_current`] and [`Engine::whatif_many_current`] (provisional) are the same as of now, at an
+//! instant the caller has pinned. A scenario as of now keeps the lists of recorded functions it reads in memory, as recorded.
 //!
 //! The cost of the restart scheme: a function whose k computed inputs are all missing when it
 //! starts runs up to k + 1 times and re-reads its earlier inputs each time (O(k^2) reads at
